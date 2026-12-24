@@ -1,12 +1,17 @@
 #include "platform_utils.h"
 #include "localization.h"
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>
+#include <sherrors.h>
+#include <shobjidl.h>
 #include <winioctl.h>
 #else
 #include <cerrno>
@@ -158,5 +163,290 @@ bool is_directory_link(const std::filesystem::path& path) {
 #else
     (void)path;
     return false;
+#endif
+}
+
+bool has_fast_directory_listing() {
+#ifdef _WIN32
+    return true;
+#else
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+// Windows resolves the path itself because the standard library normalization
+// drops one of the two leading separators of a network path.
+static std::wstring full_path(const std::filesystem::path& path) {
+    std::wstring value(MAX_PATH, L'\0');
+    DWORD length = GetFullPathNameW(path.c_str(), static_cast<DWORD>(value.size()), value.data(), nullptr);
+    if (length > value.size()) {
+        value.resize(length);
+        length = GetFullPathNameW(path.c_str(), length, value.data(), nullptr);
+    }
+    if (length == 0 || length > value.size()) return path.native();
+    value.resize(length);
+    return value;
+}
+
+// The extended prefix lifts the MAX_PATH limit; it needs an absolute, native path.
+static std::wstring extended_path(const std::filesystem::path& path) {
+    const std::wstring value = full_path(path);
+    if (value.rfind(L"\\\\?\\", 0) == 0 || value.rfind(L"\\\\.\\", 0) == 0) return value;
+    if (value.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + value.substr(2);
+    return L"\\\\?\\" + value;
+}
+#endif
+
+std::error_code list_directory(const std::filesystem::path& path,
+                               std::vector<DirectoryRecord>& records, bool& opened) {
+    records.clear();
+    opened = false;
+#ifdef _WIN32
+    std::wstring pattern = extended_path(path);
+    if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
+    pattern += L'*';
+
+    WIN32_FIND_DATAW data;
+    HANDLE handle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                     FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        // An empty volume root has no "." entry to return.
+        if (code == ERROR_FILE_NOT_FOUND) { opened = true; return {}; }
+        return std::error_code(static_cast<int>(code), std::system_category());
+    }
+    opened = true;
+    do {
+        const wchar_t* name = data.cFileName;
+        if (name[0] == L'.' && (name[1] == 0 || (name[1] == L'.' && name[2] == 0))) continue;
+        DirectoryRecord record;
+        record.name = name;
+        // For reparse points dwReserved0 holds the tag. Other tags, such as cloud
+        // files, behave like ordinary files and directories.
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            (data.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+             data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
+            record.kind = DirectoryRecordKind::link;
+        } else if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            record.kind = DirectoryRecordKind::directory;
+        } else {
+            record.size = (static_cast<std::uintmax_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        }
+        records.push_back(std::move(record));
+    } while (FindNextFileW(handle, &data));
+    const DWORD code = GetLastError();
+    FindClose(handle);
+    if (code != ERROR_NO_MORE_FILES)
+        return std::error_code(static_cast<int>(code), std::system_category());
+    return {};
+#else
+    std::error_code error;
+    std::filesystem::directory_iterator entry(path, error);
+    if (error) return error;
+    opened = true;
+    for (const std::filesystem::directory_iterator end; entry != end; entry.increment(error)) {
+        std::error_code entry_error;
+        DirectoryRecord record;
+        record.name = entry->path().filename();
+        const auto status = entry->symlink_status(entry_error);
+        if (std::filesystem::is_symlink(status)) record.kind = DirectoryRecordKind::link;
+        else if (std::filesystem::is_directory(status)) record.kind = DirectoryRecordKind::directory;
+        else if (std::filesystem::is_regular_file(status)) {
+            const auto size = entry->file_size(entry_error);
+            if (!entry_error) record.size = size;
+        }
+        records.push_back(std::move(record));
+    }
+    return error;
+#endif
+}
+
+#ifdef _WIN32
+namespace {
+// Vetoes any deletion that Windows would not send to the Recycle Bin.
+class RecycleOnlySink final : public IFileOperationProgressSink {
+public:
+    bool refused = false;
+    HRESULT delete_result = S_OK;
+
+    // Lives on the stack for the whole operation, so counting is not needed.
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** object) override {
+        if (!object) return E_POINTER;
+        if (IsEqualIID(id, IID_IUnknown) || IsEqualIID(id, IID_IFileOperationProgressSink)) {
+            *object = static_cast<IFileOperationProgressSink*>(this);
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD flags, IShellItem*) override {
+        if (flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) return S_OK;
+        refused = true;
+        return E_ABORT;
+    }
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem*, HRESULT result, IShellItem*) override {
+        if (FAILED(result)) delete_result = result;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
+};
+}
+
+bool has_trash() { return true; }
+
+TrashResult move_to_trash(const std::filesystem::path& path, std::string& error) {
+    const std::wstring target = full_path(path);
+
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    RecycleOnlySink sink;
+    IFileOperation* operation = nullptr;
+    IShellItem* item = nullptr;
+    BOOL aborted = FALSE;
+    HRESULT result = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
+                                      IID_IFileOperation, reinterpret_cast<void**>(&operation));
+    // WANTNUKEWARNING makes Windows itself ask if an accepted item turns out not to fit.
+    if (SUCCEEDED(result)) result = operation->SetOperationFlags(
+        FOF_ALLOWUNDO | FOF_NO_UI | FOF_WANTNUKEWARNING);
+    if (SUCCEEDED(result)) result = SHCreateItemFromParsingName(target.c_str(), nullptr,
+        IID_IShellItem, reinterpret_cast<void**>(&item));
+    if (SUCCEEDED(result)) result = operation->DeleteItem(item, &sink);
+    if (SUCCEEDED(result)) result = operation->PerformOperations();
+    if (SUCCEEDED(result)) operation->GetAnyOperationsAborted(&aborted);
+    if (item) item->Release();
+    if (operation) operation->Release();
+    if (SUCCEEDED(initialized)) CoUninitialize();
+
+    if (sink.refused) return TrashResult::unavailable;
+    if (SUCCEEDED(result) && FAILED(sink.delete_result)) result = sink.delete_result;
+    const bool still_there = GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (SUCCEEDED(result) && !aborted && !still_there) return TrashResult::moved;
+    if (result == COPYENGINE_E_SHARING_VIOLATION_SRC) result = HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
+    if (result == COPYENGINE_E_ACCESS_DENIED_SRC || result == COPYENGINE_E_REQUIRES_ELEVATION)
+        result = HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+    char code[16];
+    std::snprintf(code, sizeof(code), "0x%08lx", static_cast<unsigned long>(result));
+    error = HRESULT_FACILITY(result) == FACILITY_WIN32 && FAILED(result)
+        ? system_message(std::error_code(HRESULT_CODE(result), std::system_category())) : std::string("Windows error ") + code;
+    return TrashResult::failed;
+}
+#else
+bool has_trash() { return false; }
+
+TrashResult move_to_trash(const std::filesystem::path&, std::string&) {
+    return TrashResult::unavailable;
+}
+#endif
+
+#ifdef _WIN32
+static std::error_code remove_entry(const std::wstring& path, bool directory) {
+    const auto attempt = [&]() { return directory ? RemoveDirectoryW(path.c_str()) : DeleteFileW(path.c_str()); };
+    if (attempt()) return {};
+    DWORD code = GetLastError();
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (code == ERROR_ACCESS_DENIED && attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_READONLY)) {
+        SetFileAttributesW(path.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+        if (attempt()) return {};
+        code = GetLastError();
+        SetFileAttributesW(path.c_str(), attributes);
+    }
+    return std::error_code(static_cast<int>(code), std::system_category());
+}
+
+std::error_code remove_permanently(const std::filesystem::path& path) {
+    const std::wstring native = extended_path(path);
+    const DWORD attributes = GetFileAttributesW(native.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+        return std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    std::error_code first_error;
+    // Links are removed without touching their target. Other reparse points, such as
+    // cloud folders, are emptied like ordinary directories.
+    bool link = false;
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        WIN32_FIND_DATAW data;
+        const HANDLE handle = FindFirstFileW(native.c_str(), &data);
+        if (handle == INVALID_HANDLE_VALUE)
+            return std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        FindClose(handle);
+        link = data.dwReserved0 == IO_REPARSE_TAG_SYMLINK || data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT;
+    }
+    if (directory && !link) {
+        std::vector<DirectoryRecord> records;
+        bool opened = false;
+        first_error = list_directory(path, records, opened);
+        for (const auto& record : records) {
+            const auto error = remove_permanently(path / record.name);
+            if (error && !first_error) first_error = error;
+        }
+        if (first_error) return first_error;
+    }
+    return remove_entry(native, directory);
+}
+#else
+std::error_code remove_permanently(const std::filesystem::path& path) {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+    return error;
+}
+#endif
+
+std::string system_message(const std::error_code& error) {
+#ifdef _WIN32
+    if (error.category() == std::system_category()) {
+        wchar_t buffer[512];
+        DWORD length = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            nullptr, static_cast<DWORD>(error.value()), 0, buffer, 512, nullptr);
+        while (length && (buffer[length - 1] == L'\r' || buffer[length - 1] == L'\n' ||
+                          buffer[length - 1] == L'.' || buffer[length - 1] == L' ')) --length;
+        if (length) return std::filesystem::path(std::wstring(buffer, length)).u8string();
+    }
+#endif
+    return error.message();
+}
+
+std::vector<std::filesystem::path> drive_roots() {
+    std::vector<std::filesystem::path> roots;
+#ifdef _WIN32
+    const DWORD drives = GetLogicalDrives();
+    for (int index = 0; index < 26; ++index)
+        if (drives & (1u << index)) roots.emplace_back(std::wstring{static_cast<wchar_t>(L'A' + index), L':', L'\\'});
+#endif
+    return roots;
+}
+
+size_t find_name_text(const std::string& value, const std::string& needle) {
+    if (needle.empty()) return 0;
+#ifdef _WIN32
+    const std::wstring wide_value = std::filesystem::u8path(value).wstring();
+    const std::wstring wide_needle = std::filesystem::u8path(needle).wstring();
+    const int position = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT,
+        FIND_FROMSTART | LINGUISTIC_IGNORECASE | LINGUISTIC_IGNOREDIACRITIC,
+        wide_value.data(), static_cast<int>(wide_value.size()),
+        wide_needle.data(), static_cast<int>(wide_needle.size()), nullptr, nullptr, nullptr, 0);
+    return position < 0 ? std::string::npos : static_cast<size_t>(position);
+#else
+    const auto lower = [](char character) {
+        return character >= 'A' && character <= 'Z' ? static_cast<char>(character - 'A' + 'a') : character;
+    };
+    const auto found = std::search(value.begin(), value.end(), needle.begin(), needle.end(),
+        [&](char left, char right) { return lower(left) == lower(right); });
+    return found == value.end() ? std::string::npos : static_cast<size_t>(found - value.begin());
 #endif
 }

@@ -6,6 +6,7 @@
 #include "localization.h"
 #include "settings.h"
 #include "version.h"
+#include "export_utils.h"
 #include <filesystem>
 #include <vector>
 #include <string>
@@ -16,20 +17,12 @@
 #include <sstream>
 #include <iostream>
 #include <chrono>
+#include <optional>
 #include <charconv>
 #include <array>
 #include <algorithm>
 #include "scan_controller.h"
 #include <iomanip>
-
-static short curses_color(int index) {
-    // PDCurses and ncurses assign different numeric values to the same colors.
-    static constexpr std::array<short, 8> colors{
-        COLOR_BLACK, COLOR_RED, COLOR_GREEN, COLOR_YELLOW,
-        COLOR_BLUE, COLOR_MAGENTA, COLOR_CYAN, COLOR_WHITE
-    };
-    return colors.at(static_cast<size_t>(index));
-}
 
 static const char* scan_status_name(ScanStatus status) {
     switch (status) {
@@ -57,7 +50,8 @@ static void headless_dump_frame(const std::vector<EntryInfo>& entries, int selec
                                 double last_scan_ms,
                                 int bar_fg, int bar_bg, int frame_num,
                                 int total_pages, int current_page, int page_size,
-                                const ScanResult& scan_result,
+                                const ScanResult& scan_result, SortOptions sort,
+                                const FilterOptions& filter,
                                 const std::string& async_scan_state,
                                 const ScanActivity& async_activity) {
     std::cout << "=== FRAME " << frame_num << " ===" << std::endl;
@@ -77,6 +71,11 @@ static void headless_dump_frame(const std::vector<EntryInfo>& entries, int selec
         ? async_activity.progress.bytes_processed : scan_result.progress.bytes_processed) << std::endl;
     std::cout << "scan_progress_elapsed_seconds: " << (async_activity.busy
         ? async_activity.elapsed_seconds : last_scan_ms / 1000.0) << std::endl;
+    std::cout << "sort_key: " << sort_key_name(sort.key) << std::endl;
+    std::cout << "sort_order: " << sort_order_name(sort.order) << std::endl;
+    std::cout << "filter_text: " << filter.text << std::endl;
+    std::cout << "filter_extension: " << filter.extension << std::endl;
+    std::cout << "matching_files: " << scan_result.matching_files << std::endl;
     std::cout << "language: " << language_code() << std::endl;
     std::cout << "total_entries: " << entries.size() << std::endl;
     if (total_pages > 1) {
@@ -99,7 +98,7 @@ static void headless_dump_frame(const std::vector<EntryInfo>& entries, int selec
         const auto& issue = scan_result.diagnostics[i];
         std::cout << "diagnostic_" << i << ": path=" << issue.path.u8string()
                   << " operation=" << issue.operation << " error_code=" << issue.error.value()
-                  << " message=" << issue.error.message() << std::endl;
+                  << " message=" << system_message(issue.error) << std::endl;
     }
     std::cout << "bar_fg: " << bar_fg << std::endl;
     std::cout << "bar_bg: " << bar_bg << std::endl;
@@ -173,6 +172,12 @@ static int parse_headless_event(const std::string& line) {
     if (line == "SCAN_START") return 0x10007;
     if (line == "CANCEL_SCAN") return 0x10008;
     if (line == "WAIT_SCAN") return 0x10009;
+    if (line.rfind("SORT ", 0) == 0) return 0x10003;
+    if (line.rfind("FILTER ", 0) == 0) return 0x10004;
+    if (line == "FILTER") return 0x10004;
+    if (line.rfind("EXT ", 0) == 0) return 0x10005;
+    if (line == "EXT") return 0x10005;
+    if (line == "CLEAR_FILTER") return 0x10006;
     if (line == "BACKSPACE")   return KEY_BACKSPACE;
     if (line.rfind("COLOR ", 0) == 0) return 0x10000;
     if (line.size() == 1)      return line[0];
@@ -237,6 +242,13 @@ static void update_scroll(int selected, int& scroll_offset, int visible_rows) {
     }
 }
 
+static void reset_listing_view(int& selected, int& scroll_offset, bool& need_refresh) {
+    reset_resto_state();
+    selected = 0;
+    scroll_offset = 0;
+    need_refresh = true;
+}
+
 static bool collapse_selected_directory(const std::vector<EntryInfo>& entries, int& selected,
                                          std::set<std::filesystem::path>& expanded_dirs) {
     if (entries.empty()) return false;
@@ -257,7 +269,9 @@ static ScanResult rebuild_tree_preserving_selection(
     int page_size,
     std::vector<EntryInfo>& entries,
     int& selected,
-    bool invalidate_sizes) {
+    bool invalidate_sizes,
+    SortOptions sort,
+    const FilterOptions& filter) {
     std::filesystem::path selected_path;
     if (invalidate_sizes && selected >= 0 && selected < static_cast<int>(entries.size()) &&
         entries[selected].type != "[RESTO_NEXT]" && entries[selected].type != "[RESTO_PREV]")
@@ -267,7 +281,10 @@ static ScanResult rebuild_tree_preserving_selection(
         clear_dir_size_cache();
         prune_tree_state(expanded_dirs);
     }
-    auto result = scan_tree_entries(current_path, expanded_dirs, page_size);
+    ScanOptions options;
+    options.sort = sort;
+    options.filter = filter;
+    auto result = scan_tree_entries(current_path, expanded_dirs, page_size, options);
     entries = result.entries;
     if (invalidate_sizes && !selected_path.empty()) {
         auto restored = std::find_if(entries.begin(), entries.end(), [&](const EntryInfo& entry) {
@@ -301,11 +318,11 @@ static bool resolve_directory_root(const std::filesystem::path& requested_path,
     std::error_code error;
     candidate = fs::canonical(candidate, error);
     if (error) {
-        error_message = error.message();
+        error_message = system_message(error);
         return false;
     }
     if (!fs::is_directory(candidate, error) || error) {
-        error_message = error ? error.message()
+        error_message = error ? system_message(error)
             : std::make_error_code(std::errc::not_a_directory).message();
         return false;
     }
@@ -319,7 +336,8 @@ static bool navigate_to_root(const std::filesystem::path& requested_path,
                              ScanResult& scan_result, int& selected, int& scroll_offset,
                              int visible_rows, double& last_scan_ms,
                              const std::filesystem::path& select_on_return,
-                             std::string& error_message) {
+                             std::string& error_message,
+                             SortOptions sort, const FilterOptions& filter) {
     namespace fs = std::filesystem;
     fs::path candidate;
     if (!resolve_directory_root(requested_path, current_path, candidate, error_message)) return false;
@@ -327,6 +345,8 @@ static bool navigate_to_root(const std::filesystem::path& requested_path,
     clear_dir_size_cache();
     ScanOptions options;
     options.reset_pagination = true;
+    options.sort = sort;
+    options.filter = filter;
     const auto started = std::chrono::steady_clock::now();
     auto next_scan = scan_tree_entries(candidate, {}, page_size, options);
     last_scan_ms = std::chrono::duration<double, std::milli>(
@@ -334,7 +354,7 @@ static bool navigate_to_root(const std::filesystem::path& requested_path,
     if (next_scan.status == ScanStatus::failed) {
         error_message = next_scan.diagnostics.empty()
             ? std::make_error_code(std::errc::io_error).message()
-            : next_scan.diagnostics.front().error.message();
+            : system_message(next_scan.diagnostics.front().error);
         return false;
     }
 
@@ -362,17 +382,102 @@ static bool navigate_to_parent(std::filesystem::path& current_path,
                                int page_size, std::vector<EntryInfo>& entries,
                                ScanResult& scan_result, int& selected, int& scroll_offset,
                                int visible_rows, double& last_scan_ms,
-                               std::string& error_message) {
+                               std::string& error_message, SortOptions sort,
+                               const FilterOptions& filter) {
     namespace fs = std::filesystem;
     std::error_code error;
     const fs::path absolute_path = fs::absolute(current_path, error).lexically_normal();
-    if (error) { error_message = error.message(); return false; }
+    if (error) { error_message = system_message(error); return false; }
     if (absolute_path == absolute_path.root_path()) return false;
     const fs::path parent = absolute_path.parent_path();
     if (parent.empty() || parent == absolute_path) return false;
     return navigate_to_root(parent, current_path, expanded_dirs, page_size, entries,
         scan_result, selected, scroll_offset, visible_rows, last_scan_ms,
-        absolute_path, error_message);
+        absolute_path, error_message, sort, filter);
+}
+
+static void print_export_diagnostics(const std::vector<ScanIssue>& diagnostics) {
+    for (const auto& issue : diagnostics) {
+        std::cerr << issue.path.u8string() << ": " << issue.operation << ": "
+                  << system_message(issue.error) << " (error " << issue.error.value() << ")\n";
+    }
+}
+
+static int run_export(const std::filesystem::path& requested_root, const std::string& format,
+                      const std::optional<std::filesystem::path>& output_path,
+                      int page_size, const SortOptions& sort, const FilterOptions& filter) {
+    namespace fs = std::filesystem;
+    ExportDocument document;
+    document.sort = sort;
+    document.filter = filter;
+    ScanStatus scan_status = ScanStatus::failed;
+
+    std::error_code error;
+    const fs::path root = fs::canonical(requested_root, error);
+    if (error) {
+        std::error_code absolute_error;
+        document.root = fs::absolute(requested_root, absolute_error).lexically_normal();
+        if (absolute_error) document.root = requested_root;
+        document.complete = false;
+        document.diagnostics.push_back({document.root, "root", error});
+    } else {
+        document.root = root;
+        ScanOptions options;
+        options.paginate = false;
+        options.sort = sort;
+        options.filter = filter;
+        const auto result = scan_tree_entries(root, {}, page_size, options);
+        scan_status = result.status;
+        document.complete = result.status == ScanStatus::complete;
+        document.entries = result.entries;
+        document.diagnostics = result.diagnostics;
+    }
+
+    print_export_diagnostics(document.diagnostics);
+    if (scan_status == ScanStatus::failed) {
+        if (format == "json" && !output_path) std::cout << serialize_export_json(document);
+        return 1;
+    }
+
+    const std::string contents = format == "json"
+        ? serialize_export_json(document) : serialize_export_csv(document);
+    if (output_path) {
+        std::string write_error;
+        if (!write_export_file_atomic(contents, *output_path, write_error)) {
+            std::cerr << text(Text::ExportWriteError) << write_error << "\n";
+            return 1;
+        }
+    } else {
+        std::cout.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        std::cout.flush();
+        if (!std::cout) {
+            std::cerr << text(Text::ExportWriteError) << "stdout\n";
+            return 1;
+        }
+    }
+    return export_exit_code(scan_status);
+}
+
+// Prefers the Recycle Bin; permanent deletion always needs its own confirmation.
+// Returns whether the listing must be rescanned.
+static bool delete_with_confirmation(const EntryInfo& entry) {
+    const std::string name = " \"" + entry.name + "\"?";
+    if (has_trash()) {
+        if (!confirm_popup(text(Text::TrashPrompt) + name)) return false;
+        std::string error;
+        const auto result = move_to_trash(entry.full_path, error);
+        if (result == TrashResult::moved) return true;
+        if (result == TrashResult::failed) {
+            message_popup(std::string(text(Text::Error)) + ": " + error);
+            return true;
+        }
+        if (!confirm_popup(text(Text::PermanentDeletePrompt) + name)) return false;
+    } else if (!confirm_popup(text(Text::DeletePrompt) + name)) {
+        return false;
+    }
+    if (const auto error = remove_permanently(entry.full_path))
+        message_popup(std::string(text(Text::Error)) + ": " + system_message(error));
+    return true;
 }
 
 int main(int argc, char* argv[]) {
@@ -380,8 +485,20 @@ int main(int argc, char* argv[]) {
     bool headless = false;
     bool show_usage = false;
     bool show_version = false;
-    int page_size = 30;
+    bool save_preferences_requested = false;
+    const auto config_path = configuration_file();
+    std::string config_error;
+    Preferences preferences = load_preferences(config_path, config_error);
+    set_language(preferences.language);
+    int page_size = preferences.page_size;
+    bool page_size_argument = false;
+    SortOptions sort_options;
+    FilterOptions active_filter;
     std::filesystem::path start_path = ".";
+    bool export_requested = false;
+    std::string export_format;
+    std::optional<std::string> export_output_argument;
+    size_t positional_argument_count = 0;
 
     const auto arguments = command_line_arguments(argc, argv);
     for (size_t i = 0; i < arguments.size(); ++i) {
@@ -392,6 +509,8 @@ int main(int argc, char* argv[]) {
             show_usage = true;
         } else if (arg == "--version") {
             show_version = true;
+        } else if (arg == "--save-settings") {
+            save_preferences_requested = true;
         } else if (arg == "--lang" || arg.rfind("--lang=", 0) == 0) {
             std::string value;
             if (arg == "--lang") {
@@ -403,6 +522,7 @@ int main(int argc, char* argv[]) {
                 std::cerr << text(Text::LanguageError) << "\n";
                 return 2;
             }
+            preferences.language = value;
         } else if (arg == "--page-size" || arg.rfind("--page-size=", 0) == 0) {
             std::string value;
             if (arg == "--page-size") {
@@ -417,10 +537,114 @@ int main(int argc, char* argv[]) {
                 return 2;
             }
             page_size = parsed;
+            page_size_argument = true;
+            preferences.page_size = parsed;
+        } else if (arg == "--export" || arg.rfind("--export=", 0) == 0) {
+            if (export_requested) {
+                std::cerr << text(Text::ExportOptionError) << "\n";
+                return 2;
+            }
+            std::string value;
+            if (arg == "--export") {
+                if (i + 1 >= arguments.size() || arguments[i + 1].rfind("--", 0) == 0) {
+                    std::cerr << text(Text::ExportFormatError) << "\n";
+                    return 2;
+                }
+                value = arguments[++i];
+            } else {
+                value = arg.substr(9);
+            }
+            if (value != "json" && value != "csv") {
+                std::cerr << text(Text::ExportFormatError) << "\n";
+                return 2;
+            }
+            export_requested = true;
+            export_format = value;
+        } else if (arg == "--output" || arg.rfind("--output=", 0) == 0) {
+            if (export_output_argument) {
+                std::cerr << text(Text::ExportOptionError) << "\n";
+                return 2;
+            }
+            std::string value;
+            if (arg == "--output") {
+                if (i + 1 >= arguments.size() || arguments[i + 1].rfind("--", 0) == 0) {
+                    std::cerr << text(Text::ExportOptionError) << "\n";
+                    return 2;
+                }
+                value = arguments[++i];
+            } else {
+                value = arg.substr(9);
+            }
+            if (value.empty()) {
+                std::cerr << text(Text::ExportOptionError) << "\n";
+                return 2;
+            }
+            export_output_argument = value;
+        } else if (arg == "--sort" || arg.rfind("--sort=", 0) == 0) {
+            std::string value;
+            if (arg == "--sort") {
+                if (i + 1 < arguments.size()) value = arguments[++i];
+            } else {
+                value = arg.substr(7);
+            }
+            if (!parse_sort_key(value, sort_options.key)) {
+                std::cerr << text(Text::SortKeyError) << "\n";
+                return 2;
+            }
+        } else if (arg == "--order" || arg.rfind("--order=", 0) == 0) {
+            std::string value;
+            if (arg == "--order") {
+                if (i + 1 < arguments.size()) value = arguments[++i];
+            } else {
+                value = arg.substr(8);
+            }
+            if (!parse_sort_order(value, sort_options.order)) {
+                std::cerr << text(Text::SortOrderError) << "\n";
+                return 2;
+            }
+        } else if (arg == "--filter" || arg.rfind("--filter=", 0) == 0) {
+            if (arg == "--filter") {
+                if (i + 1 >= arguments.size() || arguments[i + 1].rfind("--", 0) == 0) {
+                    std::cerr << text(Text::FilterTextError) << "\n";
+                    return 2;
+                }
+                active_filter.text = arguments[++i];
+            } else {
+                active_filter.text = arg.substr(9);
+            }
+        } else if (arg == "--ext" || arg.rfind("--ext=", 0) == 0) {
+            if (arg == "--ext") {
+                if (i + 1 >= arguments.size() || arguments[i + 1].rfind("--", 0) == 0) {
+                    std::cerr << text(Text::FilterExtensionError) << "\n";
+                    return 2;
+                }
+                active_filter.extension = arguments[++i];
+            } else {
+                active_filter.extension = arg.substr(6);
+            }
         } else if (!arg.empty() && arg[0] != '-') {
+            ++positional_argument_count;
             start_path = std::filesystem::u8path(arg);
         } else {
             std::cerr << text(Text::UnknownOption) << arg << ". " << text(Text::UsageHint) << "\n";
+            return 2;
+        }
+    }
+    if (export_output_argument && !export_requested) {
+        std::cerr << text(Text::ExportOptionError) << "\n";
+        return 2;
+    }
+    if (export_requested) {
+        if (headless || save_preferences_requested) {
+            std::cerr << text(Text::ExportModeError) << "\n";
+            return 2;
+        }
+        if (positional_argument_count != 1) {
+            std::cerr << text(Text::ExportDirectoryError) << "\n";
+            return 2;
+        }
+        if (export_format == "csv" && !export_output_argument) {
+            std::cerr << text(Text::ExportOutputRequired) << "\n";
             return 2;
         }
     }
@@ -431,6 +655,14 @@ int main(int argc, char* argv[]) {
     if (show_version) {
         std::cout << "TreeFiles " << treefiles_version << "\n";
         return 0;
+    }
+
+    if (export_requested) {
+        const std::optional<std::filesystem::path> output_path = export_output_argument
+            ? std::optional<std::filesystem::path>(std::filesystem::u8path(*export_output_argument))
+            : std::nullopt;
+        return run_export(start_path, export_format, output_path, page_size,
+                          sort_options, active_filter);
     }
 
     std::error_code path_error;
@@ -444,15 +676,19 @@ int main(int argc, char* argv[]) {
         start_path = std::filesystem::canonical(requested_path, path_error);
         if (path_error) {
             std::cerr << text(Text::UnreadableDirectory) << requested_path.u8string() << ": "
-                      << path_error.message() << std::endl;
+                      << system_message(path_error) << std::endl;
             return 1;
         }
     }
 
-    const auto config_path = configuration_file();
-    std::string config_error;
-    auto colors = load_color_settings(config_path, config_error);
+    preferences.language = language_code();
+    preferences.page_size = page_size;
     if (!config_error.empty()) std::cerr << text(Text::ConfigLoadWarning) << config_error << "\n";
+    if (save_preferences_requested && !save_preferences(config_path, preferences, config_error)) {
+        std::cerr << text(Text::ConfigSaveWarning) << config_error << "\n";
+        return 1;
+    }
+    auto colors = preferences;
 
     // ==================== HEADLESS MODE ====================
     if (headless) {
@@ -488,6 +724,8 @@ int main(int argc, char* argv[]) {
                                     const std::filesystem::path& return_directory) {
             if (invalidate_sizes) clear_dir_size_cache();
             ScanOptions options;
+            options.sort = sort_options;
+            options.filter = active_filter;
             options.reset_pagination = reset_pages;
             options.pagination_pages = reset_pages
                 ? std::map<std::filesystem::path, int>{} : snapshot_resto_state();
@@ -549,7 +787,7 @@ int main(int argc, char* argv[]) {
         auto rebuild_tree = [&](bool invalidate_sizes = false) {
             auto t0 = std::chrono::high_resolution_clock::now();
             scan_result = rebuild_tree_preserving_selection(current_path, expanded_dirs,
-                page_size, entries, selected, invalidate_sizes);
+                page_size, entries, selected, invalidate_sizes, sort_options, active_filter);
             auto t1 = std::chrono::high_resolution_clock::now();
             last_scan_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             need_refresh = false;
@@ -577,7 +815,8 @@ int main(int argc, char* argv[]) {
             headless_dump_frame(entries, selected, scroll_offset, visible_rows,
                                 current_path, expanded_dirs, last_scan_ms,
                                 bar_fg, bar_bg, frame_num, total_pages, current_page, page_size,
-                                scan_result, headless_scan_state, async_scans.activity());
+                                scan_result, sort_options, active_filter,
+                                headless_scan_state, async_scans.activity());
             ++frame_num;
         };
 
@@ -585,13 +824,17 @@ int main(int argc, char* argv[]) {
         if (scan_result.status == ScanStatus::failed) {
             std::cerr << text(Text::UnreadableDirectory) << current_path.u8string() << std::endl;
             for (const auto& issue : scan_result.diagnostics)
-                std::cerr << issue.path.u8string() << ": " << issue.error.message() << std::endl;
+                std::cerr << issue.path.u8string() << ": " << system_message(issue.error) << std::endl;
             return 1;
         }
         dump_current_frame();
 
         std::string event_line;
+        bool first_event = true;
         while (running && std::getline(std::cin, event_line)) {
+            // Windows PowerShell 5.1 prefixes piped input with a UTF-8 byte-order mark.
+            if (first_event && event_line.rfind("\xEF\xBB\xBF", 0) == 0) event_line.erase(0, 3);
+            first_event = false;
             if (event_line.empty() || event_line[0] == '#')
                 continue;
 
@@ -605,7 +848,7 @@ int main(int argc, char* argv[]) {
             if (scan_result.status == ScanStatus::failed) {
                 std::cerr << text(Text::UnreadableDirectory) << current_path.u8string() << std::endl;
                 for (const auto& issue : scan_result.diagnostics)
-                    std::cerr << issue.path.u8string() << ": " << issue.error.message() << std::endl;
+                    std::cerr << issue.path.u8string() << ": " << system_message(issue.error) << std::endl;
                 return 1;
             }
 
@@ -645,7 +888,7 @@ int main(int argc, char* argv[]) {
                             }
                         } else if (!navigate_to_root(entry.full_path, current_path, expanded_dirs, page_size,
                             entries, scan_result, selected, scroll_offset, visible_rows, last_scan_ms,
-                            {}, error)) {
+                            {}, error, sort_options, active_filter)) {
                             std::cout << "=== POPUP navigation_error ===\nmessage: "
                                       << text(Text::NavigationError) << error
                                       << "\n=== END POPUP ===\n";
@@ -681,7 +924,8 @@ int main(int argc, char* argv[]) {
                         }
                     }
                 } else if (!navigate_to_parent(current_path, expanded_dirs, page_size, entries,
-                    scan_result, selected, scroll_offset, visible_rows, last_scan_ms, error) &&
+                    scan_result, selected, scroll_offset, visible_rows, last_scan_ms, error,
+                    sort_options, active_filter) &&
                     !error.empty()) {
                     std::cout << "=== POPUP navigation_error ===\nmessage: "
                               << text(Text::NavigationError) << error
@@ -703,7 +947,7 @@ int main(int argc, char* argv[]) {
                     }
                 } else if (value.empty() || !navigate_to_root(std::filesystem::u8path(value), current_path,
                     expanded_dirs, page_size, entries, scan_result, selected, scroll_offset,
-                    visible_rows, last_scan_ms, {}, error)) {
+                    visible_rows, last_scan_ms, {}, error, sort_options, active_filter)) {
                     if (error.empty()) error = std::make_error_code(std::errc::invalid_argument).message();
                     std::cout << "=== POPUP navigation_error ===\nmessage: "
                               << text(Text::NavigationError) << error
@@ -728,6 +972,63 @@ int main(int argc, char* argv[]) {
             case 0x10009:
                 publish_async_completions(async_scans.wait_until_idle());
                 if (headless_scan_state == "cancelling") headless_scan_state = "cancelled";
+                break;
+            case 0x10003: {
+                std::istringstream event(event_line);
+                std::string command, key_value, order_value, extra;
+                event >> command >> key_value >> order_value;
+                SortOptions requested = sort_options;
+                if (!(event >> extra) && parse_sort_key(key_value, requested.key) &&
+                    parse_sort_order(order_value, requested.order)) {
+                    sort_options = requested;
+                    reset_listing_view(selected, scroll_offset, need_refresh);
+                } else {
+                    std::cout << "=== POPUP error ===\nmessage: " << text(Text::InvalidSortEvent)
+                              << "\n=== END POPUP ===\n";
+                    popup_handled = true;
+                }
+                break;
+            }
+            case 's':
+            case 'S':
+                sort_options.key = sort_options.key == SortKey::size ? SortKey::name
+                    : sort_options.key == SortKey::name ? SortKey::mtime : SortKey::size;
+                reset_listing_view(selected, scroll_offset, need_refresh);
+                break;
+            case 't':
+            case 'T':
+                sort_options.order = sort_options.order == SortOrder::asc
+                    ? SortOrder::desc : SortOrder::asc;
+                reset_listing_view(selected, scroll_offset, need_refresh);
+                break;
+            case 0x10004:
+                if (event_line == "FILTER") {
+                    std::cout << "=== POPUP error ===\nmessage: " << text(Text::InvalidFilterEvent)
+                              << "\n=== END POPUP ===\n";
+                    popup_handled = true;
+                } else {
+                    active_filter.text = event_line.substr(7);
+                    reset_listing_view(selected, scroll_offset, need_refresh);
+                }
+                break;
+            case 0x10005:
+                if (event_line == "EXT") {
+                    std::cout << "=== POPUP error ===\nmessage: " << text(Text::InvalidFilterEvent)
+                              << "\n=== END POPUP ===\n";
+                    popup_handled = true;
+                } else {
+                    active_filter.extension = event_line.substr(4);
+                    reset_listing_view(selected, scroll_offset, need_refresh);
+                }
+                break;
+            case 0x10006:
+                active_filter = {};
+                reset_listing_view(selected, scroll_offset, need_refresh);
+                break;
+            case 'f':
+            case 'F':
+                active_filter = {};
+                reset_listing_view(selected, scroll_offset, need_refresh);
                 break;
             case KEY_UP:
             case 'k':
@@ -823,18 +1124,14 @@ int main(int argc, char* argv[]) {
                     std::getline(std::cin, response);
 
                     if (response == "y" || response == "Y" || response == "ENTER") {
-                        try {
-                            if (entry.type == "[DIR] ") {
-                                std::filesystem::remove_all(entry.full_path);
-                            } else {
-                                std::filesystem::remove(entry.full_path);
-                            }
+                        const auto delete_error = remove_permanently(entry.full_path);
+                        if (!delete_error) {
                             std::cout << "=== ACTION deleted ===" << std::endl;
                             std::cout << "path: " << entry.full_path.u8string() << std::endl;
                             std::cout << "=== END ACTION ===" << std::endl;
-                        } catch (const std::exception& ex) {
+                        } else {
                             std::cout << "=== POPUP error ===" << std::endl;
-                            std::cout << "message: " << ex.what() << std::endl;
+                            std::cout << "message: " << system_message(delete_error) << std::endl;
                             std::cout << "=== END POPUP ===" << std::endl;
                         }
                         need_refresh = true;
@@ -861,7 +1158,7 @@ int main(int argc, char* argv[]) {
                 for (const auto& issue : scan_result.diagnostics)
                     std::cout << "path: " << issue.path.u8string() << " operation: "
                               << issue.operation << " error_code: " << issue.error.value()
-                              << " message: " << issue.error.message() << std::endl;
+                              << " message: " << system_message(issue.error) << std::endl;
                 std::cout << "=== END POPUP ===" << std::endl;
                 popup_handled = true;
                 break;
@@ -914,6 +1211,7 @@ int main(int argc, char* argv[]) {
     cbreak();
     keypad(stdscr, TRUE);
     curs_set(0);
+    enable_mouse();
 
     int bar_bg = colors.background;
     int bar_fg = colors.foreground;
@@ -922,7 +1220,7 @@ int main(int argc, char* argv[]) {
         start_color();
         use_default_colors();
         init_pair(1, COLOR_WHITE, -1);
-        init_pair(2, curses_color(bar_fg), curses_color(bar_bg));
+        set_bar_colors(bar_fg, bar_bg);
     }
 
     endwin();
@@ -934,7 +1232,10 @@ int main(int argc, char* argv[]) {
     int scroll_offset = 0;
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
-    int visible_rows = std::max(1, rows - 1 - footer_height(cols));
+    int visible_rows = std::max(1, rows - 1 - footer_height());
+    // The list scrolls, so short pages would only hide entries. An explicit or
+    // customized size still wins.
+    if (!page_size_argument && page_size == Preferences{}.page_size) page_size = 1000;
 
     std::filesystem::path current_path = start_path;
     auto& expanded_dirs = get_expanded_dirs();
@@ -948,6 +1249,8 @@ int main(int argc, char* argv[]) {
     bool intent_reset_pages = false;
     std::string scan_notice;
     bool has_snapshot = false;
+    bool dragging_scrollbar = false;
+    std::filesystem::path clicked_path;
 
     int total_pages = 1;
     int current_page = 0;
@@ -955,6 +1258,7 @@ int main(int argc, char* argv[]) {
     std::vector<EntryInfo> entries;
     bool need_refresh = false;
     bool refresh_next_scan = false;
+    bool reset_selection = false;
     std::filesystem::path select_first_owner;
     std::filesystem::path select_last_owner;
 
@@ -964,6 +1268,8 @@ int main(int argc, char* argv[]) {
                             const std::filesystem::path& return_directory) {
         if (invalidate_sizes) clear_dir_size_cache();
         ScanOptions options;
+        options.sort = sort_options;
+        options.filter = active_filter;
         options.reset_pagination = reset_pages;
         options.pagination_pages = reset_pages
             ? std::map<std::filesystem::path, int>{} : snapshot_resto_state();
@@ -975,6 +1281,15 @@ int main(int argc, char* argv[]) {
         scan_notice.clear();
         need_refresh = false;
         refresh_next_scan = false;
+    };
+
+    auto relist = [&]() {
+        reset_selection = true;
+        if (async_scans.busy()) {
+            request_scan(intent_root, intent_expanded, true, false, intent_return_directory);
+        } else {
+            reset_listing_view(selected, scroll_offset, need_refresh);
+        }
     };
 
     request_scan(current_path, expanded_dirs, false, false, {});
@@ -994,7 +1309,7 @@ int main(int argc, char* argv[]) {
             }
 
             std::filesystem::path selected_path;
-            if (completion.root == current_path && selected >= 0 &&
+            if (!reset_selection && completion.root == current_path && selected >= 0 &&
                 selected < static_cast<int>(entries.size()) &&
                 entries[selected].type != "[RESTO_NEXT]" &&
                 entries[selected].type != "[RESTO_PREV]")
@@ -1008,6 +1323,7 @@ int main(int argc, char* argv[]) {
             expanded_dirs = std::move(completion.expanded_dirs);
             last_scan_ms = completion.elapsed_ms;
             has_snapshot = true;
+            reset_selection = false;
             selected = 0;
             const auto target_selection = !intent_return_directory.empty()
                 ? intent_return_directory : selected_path;
@@ -1027,12 +1343,14 @@ int main(int argc, char* argv[]) {
         if (!async_scans.busy() && scan_notice == text(Text::ScanCancelling))
             scan_notice = text(Text::ScanCancelledStatus);
 
-        clear();
+        sync_terminal_size();
+        erase();
         getmaxyx(stdscr, rows, cols);
         const auto activity = async_scans.activity();
-        const bool show_scan_line = activity.busy || !scan_notice.empty();
+        // Quick scans finish unannounced so that the list does not jump under the pointer.
+        const bool show_scan_line = (activity.busy && activity.elapsed_seconds > 0.2) || !scan_notice.empty();
         const int list_start_row = show_scan_line ? 2 : 1;
-        visible_rows = std::max(1, rows - 1 - footer_height(cols) - (show_scan_line ? 1 : 0));
+        visible_rows = std::max(1, rows - 1 - footer_height() - (show_scan_line ? 1 : 0));
         if (need_refresh) {
             const bool invalidate_sizes = refresh_next_scan;
             request_scan(current_path, expanded_dirs, false, invalidate_sizes, {});
@@ -1054,14 +1372,16 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        clear();
-        draw_header(cols, current_path, current_page, total_pages);
+        erase();
+        draw_header(cols, current_path, current_page, total_pages, sort_options,
+                    active_filter, scan_result.matching_files);
         if (show_scan_line) {
             std::ostringstream status;
             if (activity.busy) {
                 const bool replacing = activity.latest_root != activity.active_root;
                 status << text(replacing ? Text::ScanReplacing
                                          : activity.cancelling ? Text::ScanCancelling : Text::ScanRunning)
+                       << " | " << text(Text::CancelScanBinding)
                        << " | " << activity.progress.directories_processed << " " << text(Text::ScanDirectories)
                        << ", " << activity.progress.entries_processed << " " << text(Text::ScanEntries)
                        << ", " << activity.progress.bytes_processed << " " << text(Text::ScanBytes)
@@ -1078,13 +1398,59 @@ int main(int argc, char* argv[]) {
         }
         print_directory_entries(entries, selected, scroll_offset, visible_rows,
                                 static_cast<int>(entries.size()), list_start_row, 2);
+        const FooterTarget target = entries.empty() ? FooterTarget::none
+            : entries[selected].type == "[DIR] " ? FooterTarget::directory
+            : entries[selected].type == "[FILE]" || entries[selected].type == "[LINK]" ? FooterTarget::file
+            : FooterTarget::page;
+        set_footer_context(target, !active_filter.text.empty() || !active_filter.extension.empty(),
+                           !scan_result.diagnostics.empty());
         draw_footer(rows, cols, selected, (int)entries.size(), last_scan_ms,
-                    !scan_result.diagnostics.empty());
+                    !scan_result.diagnostics.empty(), active_filter, scan_result.matching_files);
         refresh();
         if (!running && !async_scans.busy()) break;
-        wtimeout(stdscr, async_scans.busy() ? 100 : -1);
+        wtimeout(stdscr, !async_scans.busy() ? -1 : show_scan_line ? 100 : 20);
         input = getch();
         if (input == ERR || !running) continue;
+        if (input == KEY_MOUSE) {
+            // Mouse actions select a row and then reuse the matching key below.
+            const auto mouse = read_mouse();
+            const int count = static_cast<int>(entries.size());
+            const int max_offset = std::max(0, count - visible_rows);
+            const int row = mouse.y - list_start_row;
+            const auto scroll_to = [&](int offset) {
+                scroll_offset = std::clamp(offset, 0, max_offset);
+                if (count > 0) selected = std::clamp(selected, scroll_offset,
+                    std::min(count, scroll_offset + visible_rows) - 1);
+            };
+            const auto drag_to_row = [&]() {
+                scroll_to(std::clamp(row, 0, visible_rows - 1) * max_offset / std::max(1, visible_rows - 1));
+            };
+            input = ERR;
+            if (mouse.kind == MouseKind::wheel_up) scroll_to(scroll_offset - 3);
+            else if (mouse.kind == MouseKind::wheel_down) scroll_to(scroll_offset + 3);
+            else if (mouse.kind == MouseKind::release) dragging_scrollbar = false;
+            else if (mouse.kind == MouseKind::move && dragging_scrollbar) drag_to_row();
+            else if (mouse.kind == MouseKind::press) {
+                const int index = scroll_offset + row;
+                dragging_scrollbar = max_offset > 0 && mouse.x == cols - 1 && row >= 0 && row < visible_rows;
+                if (dragging_scrollbar) {
+                    drag_to_row();
+                } else if (row >= 0 && row < visible_rows && index < count) {
+                    const auto& entry = entries[index];
+                    const bool same_entry = clicked_path == entry.full_path;
+                    selected = index;
+                    clicked_path = entry.full_path;
+                    const int branch = 2 + 5 * entry.depth;
+                    if (entry.type == "[RESTO_NEXT]" || entry.type == "[RESTO_PREV]") input = '\n';
+                    else if (entry.type == "[DIR] " && mouse.x >= branch && mouse.x < branch + 5) input = 'e';
+                    else if (mouse.double_click && same_entry) input = entry.type == "[DIR] " ? '\n' : ' ';
+                } else {
+                    input = key_at(mouse.x, mouse.y);
+                }
+            }
+            if (input == ERR) continue;
+        }
+        if (input == '?') input = show_help();
         switch (input) {
             case 'q':
             case 'Q':
@@ -1113,6 +1479,27 @@ int main(int argc, char* argv[]) {
                     intent_reset_pages = false;
                 }
                 break;
+            case 's':
+            case 'S':
+                sort_options.key = sort_options.key == SortKey::size ? SortKey::name
+                    : sort_options.key == SortKey::name ? SortKey::mtime : SortKey::size;
+                relist();
+                break;
+            case 't':
+            case 'T':
+                sort_options.order = sort_options.order == SortOrder::asc
+                    ? SortOrder::desc : SortOrder::asc;
+                relist();
+                break;
+            case '/':
+                if (prompt_for_filter(active_filter))
+                    relist();
+                break;
+            case 'f':
+            case 'F':
+                active_filter = {};
+                relist();
+                break;
             case '\n':
             case KEY_ENTER:
                 if (!entries.empty() && selected >= 0 && selected < static_cast<int>(entries.size())) {
@@ -1121,7 +1508,7 @@ int main(int argc, char* argv[]) {
                         std::string error;
                         std::filesystem::path target;
                         if (!resolve_directory_root(entry.full_path, current_path, target, error)) {
-                            confirm_popup(std::string(text(Text::NavigationError)) + error);
+                            message_popup(std::string(text(Text::NavigationError)) + error);
                         } else {
                             select_first_owner.clear();
                             select_last_owner.clear();
@@ -1135,6 +1522,9 @@ int main(int argc, char* argv[]) {
                         prev_resto(entry.full_path);
                         need_refresh = true;
                         select_last_owner = entry.full_path;
+                    } else {
+                        std::string error;
+                        if (!open_path(entry.full_path, error)) message_popup(error);
                     }
                 }
                 break;
@@ -1145,7 +1535,7 @@ int main(int argc, char* argv[]) {
                 std::error_code path_error;
                 const auto absolute_path = std::filesystem::absolute(current_path, path_error).lexically_normal();
                 if (path_error) {
-                    error = path_error.message();
+                    error = system_message(path_error);
                 } else if (absolute_path != absolute_path.root_path()) {
                     const auto parent = absolute_path.parent_path();
                     std::filesystem::path target;
@@ -1155,18 +1545,18 @@ int main(int argc, char* argv[]) {
                         request_scan(target, {}, true, true, absolute_path);
                     }
                 }
-                if (!error.empty()) confirm_popup(std::string(text(Text::NavigationError)) + error);
+                if (!error.empty()) message_popup(std::string(text(Text::NavigationError)) + error);
                 break;
             }
             case 'o':
             case 'O': {
                 std::string value;
-                if (prompt_for_path(value)) {
+                if (prompt_for_path(value, current_path)) {
                     std::string error;
                     std::filesystem::path target;
                     if (!resolve_directory_root(std::filesystem::u8path(value), current_path,
                                                 target, error)) {
-                        confirm_popup(std::string(text(Text::NavigationError)) + error);
+                        message_popup(std::string(text(Text::NavigationError)) + error);
                     } else {
                         select_first_owner.clear();
                         select_last_owner.clear();
@@ -1187,7 +1577,7 @@ int main(int argc, char* argv[]) {
                 if (!entries.empty()) {
                     std::string error;
                     if (!open_path(entries[selected].full_path, error))
-                        confirm_popup(error);
+                        message_popup(error);
                 }
                 break;
             case 'e':
@@ -1219,9 +1609,19 @@ int main(int argc, char* argv[]) {
             case KEY_LEFT:
                 need_refresh = collapse_selected_directory(entries, selected, expanded_dirs);
                 break;
+            case KEY_PPAGE:
+            case KEY_NPAGE: {
+                const int step = input == KEY_PPAGE ? -visible_rows : visible_rows;
+                const int count = static_cast<int>(entries.size());
+                scroll_offset = std::clamp(scroll_offset + step, 0, std::max(0, count - visible_rows));
+                selected = std::clamp(selected + step, 0, std::max(0, count - 1));
+                break;
+            }
+            case KEY_HOME:
             case 'g':
                 selected = 0;
                 break;
+            case KEY_END:
             case 'G':
                 if (!entries.empty()) selected = static_cast<int>(entries.size()) - 1;
                 break;
@@ -1260,17 +1660,7 @@ int main(int argc, char* argv[]) {
                     const auto& entry = entries[selected];
                     if (entry.type == "[RESTO_PREV]" || entry.type == "[RESTO_NEXT]")
                         break;
-                    std::string msg = std::string(text(Text::DeletePrompt)) + " \"" + entry.name + "\"?";
-                    if (confirm_popup(msg)) {
-                        try {
-                            if (entry.type == "[DIR] ") {
-                                std::filesystem::remove_all(entry.full_path);
-                            } else {
-                                std::filesystem::remove(entry.full_path);
-                            }
-                        } catch (const std::exception& ex) {
-                            confirm_popup(std::string(text(Text::Error)) + ": " + ex.what());
-                        }
+                    if (delete_with_confirmation(entry)) {
                         need_refresh = true;
                         refresh_next_scan = true;
                     }
@@ -1283,13 +1673,13 @@ int main(int argc, char* argv[]) {
                     if (fg >= 0 && bg >= 0) {
                         bar_fg = fg;
                         bar_bg = bg;
-                        init_pair(2, curses_color(bar_fg), curses_color(bar_bg));
+                        set_bar_colors(bar_fg, bar_bg);
                         colors = {fg, bg};
                         if (!save_color_settings(config_path, colors, config_error))
-                            confirm_popup(std::string(text(Text::ConfigSaveWarning)) + config_error);
+                            message_popup(std::string(text(Text::ConfigSaveWarning)) + config_error);
                     }
                 } else {
-                    confirm_popup(text(Text::ColorsUnsupported));
+                    message_popup(text(Text::ColorsUnsupported));
                 }
                 break;
             case 'w':

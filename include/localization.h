@@ -2,19 +2,31 @@
 #include <string>
 
 enum class Text {
-    Previous, Next, Page, Navigation, Actions, System,
-    MoveBinding, PageBinding, ExpandBinding, OpenBinding, DeleteBinding, ColorBinding, QuitBinding,
+    Previous, Next, Page,
     Scan, Yes, No, BackgroundColor, ForegroundColor,
     Black, Red, Green, Yellow, Blue, Magenta, Cyan, White,
     DeletePrompt, Error, ColorsUnsupported, Usage, PageSizeError, LanguageError,
     UnknownOption, UsageHint, UnreadableDirectory, ConfigLoadWarning, ConfigSaveWarning,
     OpenPathError, OpenCommandError, Bytes, InvalidColorEvent,
-    WarningsBinding, ScanWarnings, ScanDiagnostics, PressAnyKey, SizePartial, SizeUnavailable,
-    RefreshBinding, EnterDirectoryBinding, ParentDirectoryBinding, ChangeRootBinding,
+    ScanWarnings, ScanDiagnostics, PressAnyKey, SizePartial, SizeUnavailable,
     PathPrompt, PathPromptHint, NavigationError,
     ScanRunning, ScanCancelling, ScanReplacing, ScanShowingSnapshot,
     ScanDirectories, ScanEntries, ScanBytes, ScanActionsDisabled,
     ScanCancelledStatus, ScanFailedStatus, CancelScanBinding,
+    SortKeyError, SortOrderError, InvalidSortEvent,
+    SortLabel, SortSize, SortName, SortMtime,
+    FilterLabel, FilterNamePrompt, FilterExtensionPrompt, FilterHint,
+    FilterTextError, FilterExtensionError, InvalidFilterEvent,
+    ExportFormatError, ExportModeError, ExportDirectoryError, ExportOutputRequired,
+    ExportOptionError, ExportWriteError,
+    TrashPrompt, PermanentDeletePrompt,
+    KeyEnter, KeyBackspace, KeySpace, KeyDelete, KeyPages, KeyEnds,
+    EnterAction, OpenAction, MoreEntriesAction, ParentAction, DeleteAction, SortAction, SearchAction,
+    ClearSearchAction, WarningsAction, HelpAction, QuitAction,
+    HelpMoving, HelpItems, HelpList, HelpHint,
+    MoveAction, ScreenAction, EndsAction, UnfoldAction, FoldAction, ChangeRootAction, NextPageAction,
+    PreviousPageAction, OpenWithSystemAction, ReverseAction, RefreshAction, ColorAction,
+    ColorSample, ColorHint,
     Count
 };
 

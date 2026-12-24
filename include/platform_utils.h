@@ -1,6 +1,8 @@
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 class ConsoleEncoding {
@@ -20,3 +22,36 @@ std::filesystem::path configuration_file();
 bool replace_file(const std::filesystem::path& source, const std::filesystem::path& target, std::string& error);
 bool open_path(const std::filesystem::path& path, std::string& error);
 bool is_directory_link(const std::filesystem::path& path);
+
+enum class DirectoryRecordKind { file, directory, link };
+struct DirectoryRecord {
+    std::filesystem::path name;
+    DirectoryRecordKind kind = DirectoryRecordKind::file;
+    std::uintmax_t size = 0;
+};
+
+// Drive roots on Windows, such as C:\; empty elsewhere.
+std::vector<std::filesystem::path> drive_roots();
+// Position of `needle` in `value`, or npos. Ignores case, and accents on Windows.
+size_t find_name_text(const std::string& value, const std::string& needle);
+
+// True when list_directory() can return types and sizes without opening each entry.
+bool has_fast_directory_listing();
+// Lists one directory. On error, `records` keeps what was read and `opened` tells
+// whether the directory could be opened at all. Safe to call from several threads.
+std::error_code list_directory(const std::filesystem::path& path,
+                               std::vector<DirectoryRecord>& records, bool& opened);
+
+enum class TrashResult { moved, unavailable, failed };
+// False where only permanent deletion is implemented.
+bool has_trash();
+// Moves one item to the Recycle Bin. Never deletes permanently: `unavailable` means
+// the system would have done so and the item was left in place.
+TrashResult move_to_trash(const std::filesystem::path& path, std::string& error);
+
+// Permanently deletes a file, link or directory tree without following any link:
+// std::filesystem::remove_all() can empty the target of a Windows junction.
+std::error_code remove_permanently(const std::filesystem::path& path);
+
+// Error text in UTF-8; the standard library returns the ANSI code page on Windows.
+std::string system_message(const std::error_code& error);

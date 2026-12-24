@@ -80,6 +80,10 @@ For a release build and a distributable ZIP:
 The Windows executable statically links PDCurses and the C++ runtime. Users can
 extract the ZIP and run `treefiles.exe` without installing the development tools.
 
+After a Release build, double-click `TreeFiles.bat` to open your user folder in a
+maximized Windows Terminal, or drop a folder or drive on it. Its interface is in
+Spanish.
+
 ## Linux development
 
 On Debian/Ubuntu:
@@ -99,14 +103,24 @@ The Makefile is for Linux; use CMake or the PowerShell scripts on Windows.
 ## Usage
 
 ~~~text
-treefiles [--headless] [--page-size N] [--lang en|es] [directory]
+treefiles [--headless] [--page-size N] [--lang en|es] [--save-settings] [--sort size|name|mtime] [--order asc|desc] [--filter TEXT] [--ext EXT] [directory]
+treefiles --export json [--output FILE] [options] directory
+treefiles --export csv --output FILE [options] directory
 ~~~
 
 | Option | Behavior |
 |--------|----------|
 | `directory` | Directory to inspect; defaults to the current directory |
-| `--page-size N` / `--page-size=N` | Files and directories per page, default 30 |
+| `--page-size N` / `--page-size=N` | Files and directories per page; default 1000 on screen and 30 in headless mode |
 | `--lang en` / `--lang es` | Interface language; English is the default |
+| `--sort KEY` | Sort by `size`, `name`, or `mtime`; default `size` |
+| `--order DIR` | Sort `asc` or `desc`; default `desc` |
+| `--filter TEXT` | Keep files and links whose filename contains `TEXT` |
+| `--ext EXT` | Keep files and links with this final extension, with or without a leading dot |
+| `--export json` | Export all direct children as a versioned JSON report; defaults to stdout |
+| `--export csv --output FILE` | Export all direct children as UTF-8 CSV, replacing the output atomically |
+| `--output FILE` | Optional JSON destination; with CSV, the output file is required |
+| `--save-settings` | Save the effective language and page size for future runs |
 | `--headless` | Read events from stdin and print structured frames |
 | `--help`, `-h` | Show command-line help |
 | `--version` | Show the application version |
@@ -122,13 +136,27 @@ Quote paths containing spaces. Use the arrows to select, `E` to expand/collapse,
 ```
 
 Headless mode logs opening actions without launching external applications.
-Confirmed deletion still removes the selected file or directory.
+Confirmed deletion in headless mode is permanent and does not use the Recycle Bin.
 
 Use `--page-size N` (or `--page-size=N`) to configure the number of files and
-directories per page. The default is 30; `N` must be a positive integer up to
+directories per page. The default is 1000 on screen, where the list
+scrolls, and 30 in headless mode, unless a different saved page size is present;
+`N` must be a positive integer up to
 2147483647. The limit applies independently to every directory, including
 expanded subdirectories. Previous/next navigation rows do not count toward it.
 This option works in both interactive and headless mode. Use `--help` for usage.
+
+Settings are loaded from the same `config.ini` as bar colors. Defaults are
+English and 30 entries per page (1000 on screen). A valid config value overrides the default;
+`--lang` and `--page-size` override config for the current session. They are
+saved only when you pass `--save-settings`, for example:
+
+~~~powershell
+.\build\windows-debug\treefiles.exe --lang es --page-size 10 --save-settings .
+~~~
+
+Changing bar colors keeps the saved language and page size. Existing config
+files with only foreground/background continue to work.
 
 ```powershell
 .\build\windows-debug\treefiles.exe --page-size 10 .
@@ -139,10 +167,66 @@ This option works in both interactive and headless mode. Use `--help` for usage.
 ./build/linux-debug/treefiles --page-size 10 .
 ```
 
-Entries are sorted by size, largest first, and then by name. Expanding a folder
-shows its children in the tree. The size bar is relative to the entries displayed
-at that level. Pagination and scrolling are independent: a large page can still
-be scrolled to fit the terminal.
+Entries default to size descending, with ties sorted by name ascending. Use
+`--sort` and `--order` to choose another order. Name comparisons use UTF-8 byte
+order and do not depend on the current locale. Equal sizes or modification
+times use the name and then path as stable tie-breakers. Entries without a
+readable modification time appear after entries with a time in either
+direction, and `W` shows the scan diagnostic.
+
+Press `S` to cycle size, name, and modification time, and `T` to switch between
+ascending and descending. Changing the order starts at the first page and
+selects the first item. Sorting is applied to all real entries before
+pagination, including separately inside expanded directories. Expanding a
+folder shows its children in the tree. The size bar is relative to the entries
+displayed at that level. Pagination and scrolling are independent: a large page
+can still be scrolled to fit the terminal.
+
+Use `--filter TEXT` and `--ext EXT` together to narrow the listing. Filename
+substring and final-extension comparisons ignore ASCII letter case; non-ASCII
+UTF-8 bytes are compared exactly, without Unicode case folding or normalization.
+The extension is the final extension only, and may be written as `txt` or
+`.txt`. Filters apply to files and links in the root and expanded directories;
+directories remain visible as context. Filtering happens before pagination,
+does not expand folders automatically, and does not change directory size
+totals.
+
+### Exporting reports
+
+Export mode does not start curses, read settings or save preferences. It reports
+every direct child of the root, regardless of `--page-size`; directory entries
+include their aggregate logical byte size, but their children are not rows.
+Sorting and filters use the same rules as the interactive and headless views.
+JSON always uses stable English schema keys and canonical `file`, `directory`
+and `link` type names, regardless of `--lang`.
+
+~~~powershell
+.\build\windows-debug\treefiles.exe --export json --sort name --order asc "$env:USERPROFILE\Documents"
+.\build\windows-debug\treefiles.exe --export csv --output .\report.csv --ext txt .
+$report = Get-Content .\report.json -Raw -Encoding UTF8 | ConvertFrom-Json
+~~~
+
+~~~bash
+./build/linux-debug/treefiles --export=json --filter report --ext=.txt "$HOME/Documents" > report.json
+./build/linux-debug/treefiles --export csv --output report.csv .
+~~~
+
+The JSON v1 object contains `schema_version`, absolute UTF-8 `root`, `complete`,
+the selected `sort` and `filter`, an `entries` array and `diagnostics`. Each row
+has a slash-separated path relative to the root, canonical type, byte-accurate
+`size_bytes` (null when unavailable), depth and `size_status`. CSV has the fixed
+header `root,path,type,size_bytes,depth,size_status,scan_complete`; an unknown
+size is an empty field. CSV diagnostics go to stderr; JSON includes them in the
+report and also writes readable diagnostics to stderr. Output files are written
+to a temporary sibling and replace the destination only after the full report
+is written successfully.
+
+Exit status is 0 for a complete report, 1 when the root cannot be scanned or
+the output cannot be opened/written, 2 for invalid CLI combinations or values,
+and 3 when a valid partial report was produced. A partial report retains readable rows and marks
+`complete`/`scan_complete` false. A missing root produces a diagnostic JSON
+object on stdout when JSON targets stdout; a failed scan never replaces an
+existing output file.
 
 Displayed sizes are logical file lengths in bytes, including sparse files; they
 do not estimate how many storage blocks a file occupies. Files larger than 1 TiB
@@ -156,18 +240,24 @@ are included in directory totals.
 | Down / `j` | Move down |
 | Right / `l` | Expand a directory; advance a selected next-page row |
 | Left / `h` | Fold a directory; from a child, select and fold its parent |
-| Enter | Enter the selected directory; activates a selected page row |
+| Enter | Enter the selected directory, open the selected file, or activate a page row |
 | Backspace | Return to the parent directory |
-| `O` | Type a path relative to the current root or an absolute path |
-| `g` / `G` | Select the first / last row of the current tree |
+| `O` | Go to another path, relative to the current root or absolute; suggests folders while you type |
+| Page Up / Page Down | Move one screen up or down |
+| `g` or Home / `G` or End | Select the first / last row of the current tree |
 | `E` | Toggle directory expansion or activate a pagination row |
 | `N` / `P` | Next / previous page of the selected directory |
 | `R` | Re-scan the current root and update cached sizes |
 | Escape | Cancel the active scan and keep the last completed listing |
+| `S` | Cycle size, name, and modification-time sorting |
+| `T` | Toggle ascending or descending order |
+| `/` | Edit the filename and extension filters; Tab changes fields, Enter applies, Escape cancels |
+| `F` | Clear both filters |
 | Space | Open with the system's default application |
-| Delete | Delete the selected file or directory after confirmation |
-| `B` | Choose the bar's background and text colors |
+| Delete | Move the selected item to the Recycle Bin after confirmation (Linux: delete it permanently) |
+| `B` | Choose the bar's background and text colors, previewed as you move or hover; Escape restores them |
 | `W` | Review filesystem errors and omitted entries from the last scan |
+| `?` | Show every shortcut; press a key or click an entry to use it |
 | `Q` | Quit |
 
 Scans run in a managed background worker. While one is active, TreeFiles shows
@@ -187,6 +277,34 @@ press `W` to review the affected paths and filesystem errors.
 In the color picker, use arrows or `j/k`, Enter to confirm each color and Escape
 to cancel. The picker starts with the current colors. In delete confirmations,
 use left/right or `h/l` to select, Enter to confirm, or `y/n` to answer directly.
+"No" is selected at first and Escape cancels. On Windows, an item that the Recycle Bin
+cannot take, for example on a network drive, is only deleted permanently after a
+second confirmation. Recycled items free disk space once the Recycle Bin is emptied.
+
+While you type a path, suggestions come from the folder being typed. Until the
+first separator they also include drives and the folders in your home directory.
+Tab completes the first or highlighted one and lists what is inside, Up and Down
+highlight, and Enter or a click goes there. If the typed text is not a folder,
+Enter goes to the first suggestion.
+
+### Mouse
+
+The mouse works alongside the keyboard:
+
+| Action | Result |
+| --- | --- |
+| Click a row | Select it |
+| Click a directory's `▸`/`▾` marker | Expand or collapse it |
+| Double-click a row | Enter the directory or open the file |
+| Click a next/previous-page row | Change page |
+| Wheel | Scroll the list or the warnings |
+| Click or drag the scrollbar | Jump to that position |
+| Click a footer button | Same as pressing its key |
+| Click the path, filter or sort order in the header | Change it |
+
+The footer shows what applies to the selected row; `?` lists everything else.
+Popup options, colors and hints can be clicked too. Hold `Shift` while dragging
+to select terminal text.
 
 ### Language
 
@@ -237,24 +355,30 @@ Pipe one event per line. Arrow events use `UP`, `DOWN`, `LEFT` and `RIGHT`;
 `CD <path>` changes to a path relative to the current root or to an absolute
 path; the entire remainder of the line is treated as the literal path. Letter shortcuts work as
 in the interactive interface. `COLOR foreground background` applies and saves
-colors; `B` only logs the available choices in headless mode. Headless scans
-remain synchronous by default. `SCAN_START` starts an asynchronous scan,
-`CANCEL_SCAN` requests cancellation, and `WAIT_SCAN` waits for the active and
-replacement scans to finish. While a scan runs, frames retain the last completed
-listing and report the target and progress counters.
+colors; `SORT <key> <order>` changes sorting with canonical values such as
+`SORT mtime asc`; `FILTER <text>` sets the filename substring to the complete
+remainder of the line; `EXT <extension>` sets the final-extension filter;
+`CLEAR_FILTER` clears both. `FILTER` and `EXT` combine with the other active
+filter and reset pagination, selection, and scrolling. `B` only logs the
+available choices in headless mode. Headless scans remain synchronous by
+default. `SCAN_START` starts an asynchronous scan, `CANCEL_SCAN` requests
+cancellation, and `WAIT_SCAN` waits for the active and replacement scans to
+finish. While a scan runs, frames retain the last completed listing and report
+the target and progress counters.
 
 ~~~powershell
 'COLOR white blue', 'j', 'l', 'q' |
     .\build\windows-debug\treefiles.exe --headless --page-size 10 .
 ~~~
 
-Frames contain the current path, language, page size, pagination, selection,
-scrolling, expansion, colors, entry list, `scan_status`, and structured
+Frames contain the current path, language, page size, `sort_key`/`sort_order`,
+`filter_text`, `filter_extension`, and `matching_files`, as well as pagination,
+selection, scrolling, expansion, colors, entry list, `scan_status`, and structured
 `diagnostics_count`/`diagnostic_N` records. They also include
 `async_scan_state`, `async_scan_root`, `scan_progress_entries`,
 `scan_progress_directories`, `scan_progress_bytes`, and
 `scan_progress_elapsed_seconds`. Headless opening logs an action;
-confirmed deletion still removes files. Exit codes are 0 on success, 1 when the
+confirmed deletion removes files permanently. Exit codes are 0 on success, 1 when the
 root cannot be listed, and 2 for invalid command-line options. Errors isolated
 to a child keep accessible results and mark the scan partial.
 
