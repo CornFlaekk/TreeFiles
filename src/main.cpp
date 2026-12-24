@@ -24,15 +24,6 @@
 #include "scan_controller.h"
 #include <iomanip>
 
-static short curses_color(int index) {
-    // PDCurses and ncurses assign different numeric values to the same colors.
-    static constexpr std::array<short, 8> colors{
-        COLOR_BLACK, COLOR_RED, COLOR_GREEN, COLOR_YELLOW,
-        COLOR_BLUE, COLOR_MAGENTA, COLOR_CYAN, COLOR_WHITE
-    };
-    return colors.at(static_cast<size_t>(index));
-}
-
 static const char* scan_status_name(ScanStatus status) {
     switch (status) {
         case ScanStatus::complete: return "complete";
@@ -1229,7 +1220,7 @@ int main(int argc, char* argv[]) {
         start_color();
         use_default_colors();
         init_pair(1, COLOR_WHITE, -1);
-        init_pair(2, curses_color(bar_fg), curses_color(bar_bg));
+        set_bar_colors(bar_fg, bar_bg);
     }
 
     endwin();
@@ -1682,7 +1673,7 @@ int main(int argc, char* argv[]) {
                     if (fg >= 0 && bg >= 0) {
                         bar_fg = fg;
                         bar_bg = bg;
-                        init_pair(2, curses_color(bar_fg), curses_color(bar_bg));
+                        set_bar_colors(bar_fg, bar_bg);
                         colors = {fg, bg};
                         if (!save_color_settings(config_path, colors, config_error))
                             message_popup(std::string(text(Text::ConfigSaveWarning)) + config_error);

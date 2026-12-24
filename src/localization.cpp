@@ -55,7 +55,8 @@ const std::array<const char*, text_count> english = {
     "Clear search", "Warnings", "Help", "Quit",
     "Moving around", "Files and folders", "List", "Click an option or press its key. Esc closes",
     "Move", "Previous or next screen", "Start or end", "Unfold folder", "Fold folder", "Go to another path", "Next page",
-    "Previous page", "Open with its program", "Reverse the order", "Measure again", "Bar color"
+    "Previous page", "Open with its program", "Reverse the order", "Measure again", "Bar color",
+    "Sample  1.5 GB", "Enter chooses, Esc cancels"
 };
 const std::array<const char*, text_count> spanish_text = {
     "Anterior", "Siguiente", "Pag",
@@ -107,7 +108,8 @@ const std::array<const char*, text_count> spanish_text = {
     "Quitar b\u00fasqueda", "Avisos", "Ayuda", "Salir",
     "Moverse", "Archivos y carpetas", "Lista", "Pulsa una opci\u00f3n o su tecla. Esc cierra",
     "Mover", "Pantalla anterior o siguiente", "Principio o final", "Desplegar carpeta", "Recoger carpeta", "Ir a otra ruta", "P\u00e1gina siguiente",
-    "P\u00e1gina anterior", "Abrir con su programa", "Invertir el orden", "Volver a medir", "Color de las barras"
+    "P\u00e1gina anterior", "Abrir con su programa", "Invertir el orden", "Volver a medir", "Color de las barras",
+    "Ejemplo  1,5 GB", "Intro elige, Esc cancela"
 };
 }
 

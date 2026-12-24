@@ -40,5 +40,7 @@ void show_scan_diagnostics(const ScanResult& result);
 // Suggests folders below `current_path` while typing.
 bool prompt_for_path(std::string& utf8_path, const std::filesystem::path& current_path);
 bool prompt_for_filter(FilterOptions& filter);
+void set_bar_colors(int foreground, int background);
+// Previews every color on the list while choosing; cancelling restores the current ones.
 std::pair<int, int> bar_color_selection_popup(int foreground, int background);
 std::string format_scan_time(double ms);

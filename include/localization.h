@@ -26,6 +26,7 @@ enum class Text {
     HelpMoving, HelpItems, HelpList, HelpHint,
     MoveAction, ScreenAction, EndsAction, UnfoldAction, FoldAction, ChangeRootAction, NextPageAction,
     PreviousPageAction, OpenWithSystemAction, ReverseAction, RefreshAction, ColorAction,
+    ColorSample, ColorHint,
     Count
 };
 

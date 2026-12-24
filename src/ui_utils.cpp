@@ -86,6 +86,22 @@ MouseInput read_mouse() {
     return input;
 }
 
+// PDCurses drops movement without a pressed button but still remembers where the
+// pointer is, so popups that react to hovering ask for it between keys.
+static bool pointer_position(int& x, int& y) {
+#ifdef PDCURSES
+    MEVENT event;
+    if (getmouse(&event) != OK) return false;
+    x = event.x;
+    y = event.y;
+    return true;
+#else
+    (void)x;
+    (void)y;
+    return false;
+#endif
+}
+
 // Position of a click inside a popup, or false for any other mouse event.
 static bool popup_click(WINDOW* win, int& x, int& y, bool& inside) {
     const auto mouse = read_mouse();
@@ -1002,52 +1018,108 @@ bool prompt_for_filter(FilterOptions& filter) {
     return accepted;
 }
 
-// Returns the chosen color index, or -1 when cancelled.
-static int choose_color(WINDOW* win, const char* title, int selected) {
+static short curses_color(int index) {
+    // PDCurses and ncurses assign different numeric values to the same colors.
+    static constexpr std::array<short, 8> colors{
+        COLOR_BLACK, COLOR_RED, COLOR_GREEN, COLOR_YELLOW,
+        COLOR_BLUE, COLOR_MAGENTA, COLOR_CYAN, COLOR_WHITE
+    };
+    return colors.at(static_cast<size_t>(index));
+}
+
+void set_bar_colors(int foreground, int background) {
+    init_pair(2, curses_color(foreground), curses_color(background));
+}
+
+// Lets the user try colors for one part of the bars. `color` follows the keyboard
+// and the pointer; `other` is the part that stays the same. False when cancelled.
+static bool choose_color(WINDOW* win, const char* title, int& color, int other, bool choosing_background) {
+    constexpr short first_swatch_pair = 3;
     const std::array<const char*, 8> color_names = {
         text(Text::Black), text(Text::Red), text(Text::Green), text(Text::Yellow),
         text(Text::Blue), text(Text::Magenta), text(Text::Cyan), text(Text::White)
     };
     const int count = static_cast<int>(color_names.size());
-    werase(win);
-    box(win, 0, 0);
-    mvwaddstr(win, 1, 2, title);
+    const int first_row = 3;
+    const int sample_row = first_row + count + 1;
+    const int height = getmaxy(win), width = getmaxx(win);
+    int previewed = -1;
+    int pointer_x = -1, pointer_y = -1;
+    (void)pointer_position(pointer_x, pointer_y);
     while (true) {
-        for (int i = 0; i < count; ++i) {
-            if (i == selected) wattron(win, A_REVERSE);
-            mvwaddstr(win, 3 + i, 4, color_names[i]);
-            if (i == selected) wattroff(win, A_REVERSE);
+        if (color != previewed) {
+            // Changing the pair also recolors the bars already on screen.
+            if (choosing_background) set_bar_colors(other, color);
+            else set_bar_colors(color, other);
+            previewed = color;
+            werase(win);
+            box(win, 0, 0);
+            mvwaddstr(win, 1, 2, title);
+            for (int i = 0; i < count; ++i) {
+                const auto pair = static_cast<short>(first_swatch_pair + i);
+                init_pair(pair, COLOR_WHITE, curses_color(i));
+                wattron(win, COLOR_PAIR(pair));
+                mvwaddstr(win, first_row + i, 3, "   ");
+                wattroff(win, COLOR_PAIR(pair));
+                if (i == color) wattron(win, A_REVERSE);
+                mvwaddstr(win, first_row + i, 7, (" " + std::string(color_names[i]) + " ").c_str());
+                if (i == color) wattroff(win, A_REVERSE);
+            }
+            if (height > sample_row + 3) {
+                wattron(win, COLOR_PAIR(2));
+                for (int x = 3; x < width - 3; ++x) mvwaddch(win, sample_row, x, ACS_CKBOARD);
+                mvwaddstr(win, sample_row, 3, text(Text::ColorSample));
+                wattroff(win, COLOR_PAIR(2));
+                mvwaddstr(win, sample_row + 2, 2, text(Text::ColorHint));
+            }
+            wrefresh(win);
         }
-        wrefresh(win);
-        const int ch = wgetch(win);
-        if (ch == KEY_MOUSE) {
-            int x = 0, y = 0;
-            bool inside = false;
-            if (!popup_click(win, x, y, inside)) continue;
-            if (!inside) return -1;
-            if (y >= 3 && y < 3 + count) return y - 3;
+
+        const int input = wgetch(win);
+        if (input == KEY_MOUSE || input == ERR) {
+            MouseInput mouse;
+            if (input == KEY_MOUSE) {
+                mouse = read_mouse();
+            } else {
+                if (!pointer_position(mouse.x, mouse.y) || (mouse.x == pointer_x && mouse.y == pointer_y)) continue;
+                pointer_x = mouse.x;
+                pointer_y = mouse.y;
+                mouse.kind = MouseKind::move;
+            }
+            const bool press = mouse.kind == MouseKind::press;
+            if (!press && mouse.kind != MouseKind::move) continue;
+            const bool inside = wenclose(win, mouse.y, mouse.x);
+            if (press && !inside) return false;
+            const int row = mouse.y - getbegy(win) - first_row;
+            if (!inside || row < 0 || row >= count) continue;
+            color = row;
+            if (press) return true;
         }
-        else if ((ch == KEY_UP || ch == 'k') && selected > 0) selected--;
-        else if ((ch == KEY_DOWN || ch == 'j') && selected < count - 1) selected++;
-        else if (ch == '\n' || ch == KEY_ENTER) return selected;
-        else if (ch == 27) return -1;
+        else if ((input == KEY_UP || input == 'k') && color > 0) color--;
+        else if ((input == KEY_DOWN || input == 'j') && color < count - 1) color++;
+        else if (input == '\n' || input == KEY_ENTER) return true;
+        else if (input == 27) return false;
     }
 }
 
 std::pair<int, int> bar_color_selection_popup(int foreground, int background) {
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
-    const int win_height = 12, win_width = 28;
+    // Short terminals keep the colors and leave out the sample.
+    const int win_height = rows >= 16 ? 16 : 12, win_width = 32;
     if (rows < win_height || cols < win_width) return {-1, -1};
     WINDOW* win = newwin(win_height, win_width, (rows - win_height) / 2, (cols - win_width) / 2);
     if (!win) return {-1, -1};
     keypad(win, TRUE);
-    const int selected_bg = choose_color(win, text(Text::BackgroundColor), background);
-    const int selected_fg = selected_bg < 0 ? -1
-        : choose_color(win, text(Text::ForegroundColor), foreground);
+    wtimeout(win, 50);
+    int chosen_fg = foreground, chosen_bg = background;
+    const bool chosen =
+        choose_color(win, text(Text::BackgroundColor), chosen_bg, foreground, true) &&
+        choose_color(win, text(Text::ForegroundColor), chosen_fg, chosen_bg, false);
+    if (!chosen) set_bar_colors(foreground, background);
     close_popup(win);
-    if (selected_fg < 0) return {-1, -1};
-    return {selected_fg, selected_bg};
+    if (!chosen) return {-1, -1};
+    return {chosen_fg, chosen_bg};
 }
 
 std::string format_scan_time(double ms) {

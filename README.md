@@ -251,7 +251,7 @@ are included in directory totals.
 | `F` | Clear both filters |
 | Space | Open with the system's default application |
 | Delete | Move the selected item to the Recycle Bin after confirmation (Linux: delete it permanently) |
-| `B` | Choose the bar's background and text colors |
+| `B` | Choose the bar's background and text colors, previewed as you move or hover; Escape restores them |
 | `W` | Review filesystem errors and omitted entries from the last scan |
 | `?` | Show every shortcut; press a key or click an entry to use it |
 | `Q` | Quit |
