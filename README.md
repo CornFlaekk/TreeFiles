@@ -1,6 +1,6 @@
 # TreeFiles
 
-![TreeFiles Demostration](media/treef-demo.gif)
+![TreeFiles demonstration](media/treef-demo.gif)
 
 TreeFiles is a CLI tool for easy directory space allocation visualization.
 
@@ -80,8 +80,8 @@ For a release build and a distributable ZIP:
 The Windows executable statically links PDCurses and the C++ runtime. Users can
 extract the ZIP and run `treefiles.exe` without installing the development tools.
 
-After a Release build, double-click `TreeFiles.bat` to open your user folder in a
-maximized Windows Terminal, or drop a folder or drive on it. Its interface is in
+After a Release build, double-click `TreeFiles.bat` to choose a folder or drive in
+a maximized Windows Terminal, or drop a folder or drive on it. Its interface is in
 Spanish.
 
 ## Linux development
@@ -107,6 +107,10 @@ treefiles [--headless] [--page-size N] [--lang en|es] [--save-settings] [--sort 
 treefiles --export json [--output FILE] [options] directory
 treefiles --export csv --output FILE [options] directory
 ~~~
+
+Without a directory, the interactive interface first asks where to look: your user
+folder, the current folder or a drive, with the space left on each one. Headless
+mode uses the current folder.
 
 | Option | Behavior |
 |--------|----------|
@@ -178,8 +182,9 @@ Press `S` to cycle size, name, and modification time, and `T` to switch between
 ascending and descending. Changing the order starts at the first page and
 selects the first item. Sorting is applied to all real entries before
 pagination, including separately inside expanded directories. Expanding a
-folder shows its children in the tree. The size bar is relative to the entries
-displayed at that level. Pagination and scrolling are independent: a large page
+folder shows its children in the tree. The size bar and the percentage are relative
+to the folder that contains the entry. Wide terminals also show the modification
+date and how many files each folder contains. Pagination and scrolling are independent: a large page
 can still be scrolled to fit the terminal.
 
 Use `--filter TEXT` and `--ext EXT` together to narrow the listing. Filename
@@ -190,6 +195,19 @@ The extension is the final extension only, and may be written as `txt` or
 directories remain visible as context. Filtering happens before pagination,
 does not expand folders automatically, and does not change directory size
 totals.
+
+Searching with `/` in the interactive interface covers every subfolder and lists the
+matching files and folders with their location. With an extension, only files match.
+On Windows this search also ignores accents.
+`A` lists every file of the tree in the same way, largest first unless you change
+the order. Percentages there are relative to the whole tree. Links are not included.
+Backspace or Escape returns to the folders.
+
+### Measured sizes
+
+Folders already measured in a session are remembered, so moving around only reads
+what is missing. Deleting an item measures its parents again. Changes made by other
+programs inside a measured folder appear after pressing `R`.
 
 ### Exporting reports
 
@@ -241,20 +259,24 @@ are included in directory totals.
 | Right / `l` | Expand a directory; advance a selected next-page row |
 | Left / `h` | Fold a directory; from a child, select and fold its parent |
 | Enter | Enter the selected directory, open the selected file, or activate a page row |
-| Backspace | Return to the parent directory |
+| Backspace | Return to the parent directory, to the drives from the top of one, or from a file list to the folders |
+| `D` | Choose a drive, your user folder or the current one |
+| `A` | List the largest files of the whole tree, or return to the folders |
+| `M` or Insert | Mark or unmark the selected item; Delete then applies to every marked item |
+| Tab | Open the options menu of the selected item |
 | `O` | Go to another path, relative to the current root or absolute; suggests folders while you type |
 | Page Up / Page Down | Move one screen up or down |
 | `g` or Home / `G` or End | Select the first / last row of the current tree |
 | `E` | Toggle directory expansion or activate a pagination row |
 | `N` / `P` | Next / previous page of the selected directory |
-| `R` | Re-scan the current root and update cached sizes |
-| Escape | Cancel the active scan and keep the last completed listing |
+| `R` | Measure everything again |
+| Escape | Cancel the active scan and keep the last completed listing; otherwise unmark everything, or return to the folders |
 | `S` | Cycle size, name, and modification-time sorting |
 | `T` | Toggle ascending or descending order |
-| `/` | Edit the filename and extension filters; Tab changes fields, Enter applies, Escape cancels |
-| `F` | Clear both filters |
+| `/` | Search the whole tree by name and extension; Tab changes fields, Enter applies, Escape cancels |
+| `F` | Clear the search |
 | Space | Open with the system's default application |
-| Delete | Move the selected item to the Recycle Bin after confirmation (Linux: delete it permanently) |
+| Delete | Move the selected or marked items to the Recycle Bin after confirmation (Linux: delete them permanently) |
 | `B` | Choose the bar's background and text colors, previewed as you move or hover; Escape restores them |
 | `W` | Review filesystem errors and omitted entries from the last scan |
 | `?` | Show every shortcut; press a key or click an entry to use it |
@@ -277,7 +299,8 @@ press `W` to review the affected paths and filesystem errors.
 In the color picker, use arrows or `j/k`, Enter to confirm each color and Escape
 to cancel. The picker starts with the current colors. In delete confirmations,
 use left/right or `h/l` to select, Enter to confirm, or `y/n` to answer directly.
-"No" is selected at first and Escape cancels. On Windows, an item that the Recycle Bin
+"No" is selected at first and Escape cancels. Marks are kept while you search or sort
+and cleared when you open another folder. On Windows, an item that the Recycle Bin
 cannot take, for example on a network drive, is only deleted permanently after a
 second confirmation. Recycled items free disk space once the Recycle Bin is emptied.
 
@@ -296,6 +319,8 @@ The mouse works alongside the keyboard:
 | Click a row | Select it |
 | Click a directory's `▸`/`▾` marker | Expand or collapse it |
 | Double-click a row | Enter the directory or open the file |
+| Ctrl+click a row | Mark or unmark it |
+| Right-click a row | Open, show in the file manager, copy the path, mark or delete |
 | Click a next/previous-page row | Change page |
 | Wheel | Scroll the list or the warnings |
 | Click or drag the scrollbar | Jump to that position |
