@@ -80,6 +80,10 @@ For a release build and a distributable ZIP:
 The Windows executable statically links PDCurses and the C++ runtime. Users can
 extract the ZIP and run `treefiles.exe` without installing the development tools.
 
+After a Release build, double-click `TreeFiles.bat` to open your user folder in a
+maximized Windows Terminal, or drop a folder or drive on it. Its interface is in
+Spanish.
+
 ## Linux development
 
 On Debian/Ubuntu:
