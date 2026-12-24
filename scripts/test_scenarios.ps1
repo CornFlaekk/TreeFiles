@@ -109,6 +109,20 @@ try {
     Check (-not (Test-Path -LiteralPath $deleteFile)) 'confirmed delete removes the fixture'
     Check ((Frame $output 1).Contains('total_entries: 0')) 'deleting last file leaves an empty tree'
 
+    $linkedTarget = Join-Path $testRoot 'linked target'
+    $linkParent = Join-Path $testRoot 'link parent'
+    New-Item -ItemType Directory -Path $linkedTarget, (Join-Path $linkParent 'folder/deep') -Force | Out-Null
+    $survivor = Join-Path $linkedTarget 'survivor.txt'
+    Write-TestFile $survivor 5
+    $readOnly = Join-Path $linkParent 'folder/deep/read_only.txt'
+    Write-TestFile $readOnly 5
+    (Get-Item -LiteralPath $readOnly).IsReadOnly = $true
+    New-Item -ItemType Junction -Path (Join-Path $linkParent 'folder/deep/junction') -Target $linkedTarget | Out-Null
+    $output = Run-Headless @('DELETE', 'y', 'q') $linkParent
+    Check ($output.Contains('=== ACTION deleted ===')) 'folder containing a junction is deleted'
+    Check (-not (Test-Path -LiteralPath (Join-Path $linkParent 'folder'))) 'nested and read-only content is removed'
+    Check (Test-Path -LiteralPath $survivor) 'deleting a folder keeps the target of a nested junction'
+
     $bigDirectory = Join-Path $testRoot 'bigdir'
     New-Item -ItemType Directory -Path $bigDirectory | Out-Null
     for ($index = 0; $index -lt 50; $index++) {

@@ -125,7 +125,7 @@ static std::string json_diagnostic(const ScanIssue& issue) {
     output << "{\"path\":" << json_string(issue.path.u8string())
            << ",\"operation\":" << json_string(issue.operation)
            << ",\"error_code\":" << issue.error.value()
-           << ",\"message\":" << json_string(issue.error.message()) << '}';
+           << ",\"message\":" << json_string(system_message(issue.error)) << '}';
     return output.str();
 }
 

@@ -435,7 +435,8 @@ bool confirm_popup(const std::string& message) {
         mvwaddstr(win, 2 + static_cast<int>(line), 2, lines[line].c_str());
 
     const char* options[2] = {text(Text::Yes), text(Text::No)};
-    int selected = 0;
+    // Start on "No" so that a stray Enter never confirms.
+    int selected = 1;
 
     while (true) {
         for (int i = 0; i < 2; ++i) {
@@ -465,7 +466,7 @@ bool confirm_popup(const std::string& message) {
             touchwin(stdscr);
             refresh();
             return true;
-        } else if (ch == 'n' || ch == 'N') {
+        } else if (ch == 'n' || ch == 'N' || ch == 27) {
             delwin(win);
             touchwin(stdscr);
             refresh();
@@ -482,7 +483,7 @@ void show_scan_diagnostics(const ScanResult& result) {
     std::vector<std::string> lines;
     lines.reserve(result.diagnostics.size());
     for (const auto& issue : result.diagnostics) {
-        lines.push_back(issue.path.u8string() + " [" + issue.operation + "]: " + issue.error.message());
+        lines.push_back(issue.path.u8string() + " [" + issue.operation + "]: " + system_message(issue.error));
     }
     const int height = std::min(rows - 2, std::max(6, std::min(12, static_cast<int>(lines.size()) + 4)));
     const int width = std::min(cols - 2, 100);

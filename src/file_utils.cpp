@@ -307,14 +307,14 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
     report_progress(options, result, normalized);
     if (check_cancelled(options, result)) return measured;
     if (!injectable && !options.file_size_reader && has_fast_directory_listing()) {
-        measured = measure_with_listings(normalized, options, result);
+        measured = measure_with_listings(dir_path, options, result);
         if (result.status != ScanStatus::cancelled && measured.status == SizeStatus::complete)
             store_directory_size(normalized, measured, options, result);
         return measured;
     }
-    std::error_code error = injected_error(options, normalized, "directory_open");
+    std::error_code error = injected_error(options, dir_path, "directory_open");
     fs::directory_iterator iterator;
-    if (!error) iterator = fs::directory_iterator(normalized, fs::directory_options::none, error);
+    if (!error) iterator = fs::directory_iterator(dir_path, fs::directory_options::none, error);
     if (error) {
         record_issue(result, normalized, "directory_open", error);
         measured.status = SizeStatus::unavailable;

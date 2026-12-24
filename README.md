@@ -132,7 +132,7 @@ Quote paths containing spaces. Use the arrows to select, `E` to expand/collapse,
 ```
 
 Headless mode logs opening actions without launching external applications.
-Confirmed deletion still removes the selected file or directory.
+Confirmed deletion in headless mode is permanent and does not use the Recycle Bin.
 
 Use `--page-size N` (or `--page-size=N`) to configure the number of files and
 directories per page. The default is 30 unless a saved page size is present;
@@ -248,7 +248,7 @@ are included in directory totals.
 | `/` | Edit the filename and extension filters; Tab changes fields, Enter applies, Escape cancels |
 | `F` | Clear both filters |
 | Space | Open with the system's default application |
-| Delete | Delete the selected file or directory after confirmation |
+| Delete | Move the selected item to the Recycle Bin after confirmation (Linux: delete it permanently) |
 | `B` | Choose the bar's background and text colors |
 | `W` | Review filesystem errors and omitted entries from the last scan |
 | `Q` | Quit |
@@ -270,6 +270,9 @@ press `W` to review the affected paths and filesystem errors.
 In the color picker, use arrows or `j/k`, Enter to confirm each color and Escape
 to cancel. The picker starts with the current colors. In delete confirmations,
 use left/right or `h/l` to select, Enter to confirm, or `y/n` to answer directly.
+"No" is selected at first and Escape cancels. On Windows, an item that the Recycle Bin
+cannot take, for example on a network drive, is only deleted permanently after a
+second confirmation. Recycled items free disk space once the Recycle Bin is emptied.
 
 ### Language
 
@@ -343,7 +346,7 @@ selection, scrolling, expansion, colors, entry list, `scan_status`, and structur
 `async_scan_state`, `async_scan_root`, `scan_progress_entries`,
 `scan_progress_directories`, `scan_progress_bytes`, and
 `scan_progress_elapsed_seconds`. Headless opening logs an action;
-confirmed deletion still removes files. Exit codes are 0 on success, 1 when the
+confirmed deletion removes files permanently. Exit codes are 0 on success, 1 when the
 root cannot be listed, and 2 for invalid command-line options. Errors isolated
 to a child keep accessible results and mark the scan partial.
 

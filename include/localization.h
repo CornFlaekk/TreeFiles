@@ -21,6 +21,7 @@ enum class Text {
     FilterTextError, FilterExtensionError, InvalidFilterEvent,
     ExportFormatError, ExportModeError, ExportDirectoryError, ExportOutputRequired,
     ExportOptionError, ExportWriteError,
+    TrashPrompt, PermanentDeletePrompt,
     Count
 };
 

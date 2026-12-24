@@ -107,7 +107,7 @@ static void headless_dump_frame(const std::vector<EntryInfo>& entries, int selec
         const auto& issue = scan_result.diagnostics[i];
         std::cout << "diagnostic_" << i << ": path=" << issue.path.u8string()
                   << " operation=" << issue.operation << " error_code=" << issue.error.value()
-                  << " message=" << issue.error.message() << std::endl;
+                  << " message=" << system_message(issue.error) << std::endl;
     }
     std::cout << "bar_fg: " << bar_fg << std::endl;
     std::cout << "bar_bg: " << bar_bg << std::endl;
@@ -327,11 +327,11 @@ static bool resolve_directory_root(const std::filesystem::path& requested_path,
     std::error_code error;
     candidate = fs::canonical(candidate, error);
     if (error) {
-        error_message = error.message();
+        error_message = system_message(error);
         return false;
     }
     if (!fs::is_directory(candidate, error) || error) {
-        error_message = error ? error.message()
+        error_message = error ? system_message(error)
             : std::make_error_code(std::errc::not_a_directory).message();
         return false;
     }
@@ -363,7 +363,7 @@ static bool navigate_to_root(const std::filesystem::path& requested_path,
     if (next_scan.status == ScanStatus::failed) {
         error_message = next_scan.diagnostics.empty()
             ? std::make_error_code(std::errc::io_error).message()
-            : next_scan.diagnostics.front().error.message();
+            : system_message(next_scan.diagnostics.front().error);
         return false;
     }
 
@@ -396,7 +396,7 @@ static bool navigate_to_parent(std::filesystem::path& current_path,
     namespace fs = std::filesystem;
     std::error_code error;
     const fs::path absolute_path = fs::absolute(current_path, error).lexically_normal();
-    if (error) { error_message = error.message(); return false; }
+    if (error) { error_message = system_message(error); return false; }
     if (absolute_path == absolute_path.root_path()) return false;
     const fs::path parent = absolute_path.parent_path();
     if (parent.empty() || parent == absolute_path) return false;
@@ -408,7 +408,7 @@ static bool navigate_to_parent(std::filesystem::path& current_path,
 static void print_export_diagnostics(const std::vector<ScanIssue>& diagnostics) {
     for (const auto& issue : diagnostics) {
         std::cerr << issue.path.u8string() << ": " << issue.operation << ": "
-                  << issue.error.message() << " (error " << issue.error.value() << ")\n";
+                  << system_message(issue.error) << " (error " << issue.error.value() << ")\n";
     }
 }
 
@@ -465,6 +465,28 @@ static int run_export(const std::filesystem::path& requested_root, const std::st
         }
     }
     return export_exit_code(scan_status);
+}
+
+// Prefers the Recycle Bin; permanent deletion always needs its own confirmation.
+// Returns whether the listing must be rescanned.
+static bool delete_with_confirmation(const EntryInfo& entry) {
+    const std::string name = " \"" + entry.name + "\"?";
+    if (has_trash()) {
+        if (!confirm_popup(text(Text::TrashPrompt) + name)) return false;
+        std::string error;
+        const auto result = move_to_trash(entry.full_path, error);
+        if (result == TrashResult::moved) return true;
+        if (result == TrashResult::failed) {
+            confirm_popup(std::string(text(Text::Error)) + ": " + error);
+            return true;
+        }
+        if (!confirm_popup(text(Text::PermanentDeletePrompt) + name)) return false;
+    } else if (!confirm_popup(text(Text::DeletePrompt) + name)) {
+        return false;
+    }
+    if (const auto error = remove_permanently(entry.full_path))
+        confirm_popup(std::string(text(Text::Error)) + ": " + system_message(error));
+    return true;
 }
 
 int main(int argc, char* argv[]) {
@@ -661,7 +683,7 @@ int main(int argc, char* argv[]) {
         start_path = std::filesystem::canonical(requested_path, path_error);
         if (path_error) {
             std::cerr << text(Text::UnreadableDirectory) << requested_path.u8string() << ": "
-                      << path_error.message() << std::endl;
+                      << system_message(path_error) << std::endl;
             return 1;
         }
     }
@@ -809,7 +831,7 @@ int main(int argc, char* argv[]) {
         if (scan_result.status == ScanStatus::failed) {
             std::cerr << text(Text::UnreadableDirectory) << current_path.u8string() << std::endl;
             for (const auto& issue : scan_result.diagnostics)
-                std::cerr << issue.path.u8string() << ": " << issue.error.message() << std::endl;
+                std::cerr << issue.path.u8string() << ": " << system_message(issue.error) << std::endl;
             return 1;
         }
         dump_current_frame();
@@ -833,7 +855,7 @@ int main(int argc, char* argv[]) {
             if (scan_result.status == ScanStatus::failed) {
                 std::cerr << text(Text::UnreadableDirectory) << current_path.u8string() << std::endl;
                 for (const auto& issue : scan_result.diagnostics)
-                    std::cerr << issue.path.u8string() << ": " << issue.error.message() << std::endl;
+                    std::cerr << issue.path.u8string() << ": " << system_message(issue.error) << std::endl;
                 return 1;
             }
 
@@ -1109,18 +1131,14 @@ int main(int argc, char* argv[]) {
                     std::getline(std::cin, response);
 
                     if (response == "y" || response == "Y" || response == "ENTER") {
-                        try {
-                            if (entry.type == "[DIR] ") {
-                                std::filesystem::remove_all(entry.full_path);
-                            } else {
-                                std::filesystem::remove(entry.full_path);
-                            }
+                        const auto delete_error = remove_permanently(entry.full_path);
+                        if (!delete_error) {
                             std::cout << "=== ACTION deleted ===" << std::endl;
                             std::cout << "path: " << entry.full_path.u8string() << std::endl;
                             std::cout << "=== END ACTION ===" << std::endl;
-                        } catch (const std::exception& ex) {
+                        } else {
                             std::cout << "=== POPUP error ===" << std::endl;
-                            std::cout << "message: " << ex.what() << std::endl;
+                            std::cout << "message: " << system_message(delete_error) << std::endl;
                             std::cout << "=== END POPUP ===" << std::endl;
                         }
                         need_refresh = true;
@@ -1147,7 +1165,7 @@ int main(int argc, char* argv[]) {
                 for (const auto& issue : scan_result.diagnostics)
                     std::cout << "path: " << issue.path.u8string() << " operation: "
                               << issue.operation << " error_code: " << issue.error.value()
-                              << " message: " << issue.error.message() << std::endl;
+                              << " message: " << system_message(issue.error) << std::endl;
                 std::cout << "=== END POPUP ===" << std::endl;
                 popup_handled = true;
                 break;
@@ -1467,7 +1485,7 @@ int main(int argc, char* argv[]) {
                 std::error_code path_error;
                 const auto absolute_path = std::filesystem::absolute(current_path, path_error).lexically_normal();
                 if (path_error) {
-                    error = path_error.message();
+                    error = system_message(path_error);
                 } else if (absolute_path != absolute_path.root_path()) {
                     const auto parent = absolute_path.parent_path();
                     std::filesystem::path target;
@@ -1582,17 +1600,7 @@ int main(int argc, char* argv[]) {
                     const auto& entry = entries[selected];
                     if (entry.type == "[RESTO_PREV]" || entry.type == "[RESTO_NEXT]")
                         break;
-                    std::string msg = std::string(text(Text::DeletePrompt)) + " \"" + entry.name + "\"?";
-                    if (confirm_popup(msg)) {
-                        try {
-                            if (entry.type == "[DIR] ") {
-                                std::filesystem::remove_all(entry.full_path);
-                            } else {
-                                std::filesystem::remove(entry.full_path);
-                            }
-                        } catch (const std::exception& ex) {
-                            confirm_popup(std::string(text(Text::Error)) + ": " + ex.what());
-                        }
+                    if (delete_with_confirmation(entry)) {
                         need_refresh = true;
                         refresh_next_scan = true;
                     }

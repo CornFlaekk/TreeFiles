@@ -49,7 +49,8 @@ const std::array<const char*, text_count> english = {
     "--filter requires a value.", "--ext requires a value.", "Invalid filter event.",
     "--export requires json or csv.", "--export cannot be combined with --headless or --save-settings.",
     "--export requires exactly one directory argument.", "CSV export requires --output PATH.",
-    "Invalid or duplicate export option.", "Cannot write export output: "
+    "Invalid or duplicate export option.", "Cannot write export output: ",
+    "Move to the Recycle Bin", "It cannot go to the Recycle Bin. Delete PERMANENTLY"
 };
 const std::array<const char*, text_count> spanish_text = {
     "Anterior", "Siguiente", "Pag", "Navegar", "Acciones", "Sistema",
@@ -95,7 +96,8 @@ const std::array<const char*, text_count> spanish_text = {
     "--filter requiere un valor.", "--ext requiere un valor.", "Evento de filtro no v\u00e1lido.",
     "--export requiere json o csv.", "--export no se puede combinar con --headless o --save-settings.",
     "--export requiere exactamente un directorio.", "La exportaci\u00f3n CSV requiere --output RUTA.",
-    "Opci\u00f3n de exportaci\u00f3n no v\u00e1lida o duplicada.", "No se pudo escribir la exportaci\u00f3n: "
+    "Opci\u00f3n de exportaci\u00f3n no v\u00e1lida o duplicada.", "No se pudo escribir la exportaci\u00f3n: ",
+    "Mover a la papelera", "No cabe en la papelera o no la admite. Borrar PARA SIEMPRE"
 };
 }
 
