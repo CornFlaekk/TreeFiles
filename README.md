@@ -274,6 +274,24 @@ use left/right or `h/l` to select, Enter to confirm, or `y/n` to answer directly
 cannot take, for example on a network drive, is only deleted permanently after a
 second confirmation. Recycled items free disk space once the Recycle Bin is emptied.
 
+### Mouse
+
+The mouse works alongside the keyboard:
+
+| Action | Result |
+| --- | --- |
+| Click a row | Select it |
+| Click a directory's `▸`/`▾` marker | Expand or collapse it |
+| Double-click a row | Enter the directory or open the file |
+| Click a next/previous-page row | Change page |
+| Wheel | Scroll the list or the warnings |
+| Click or drag the scrollbar | Jump to that position |
+| Click a footer label, or a single key inside its brackets | Same as pressing that key |
+| Click the path, filter or sort order in the header | Change it |
+
+Popup options, colors and hints can be clicked too. Hold `Shift` while dragging
+to select terminal text.
+
 ### Language
 
 English is the default. Select Spanish for a session with:

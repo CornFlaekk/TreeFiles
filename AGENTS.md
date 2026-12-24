@@ -27,7 +27,7 @@ TreeFiles/
 │   ├── platform_utils.h       # Windows/Linux helpers and config location
 │   └── version.h              # Application version
 ├── src/
-│   ├── main.cpp               # Entry point: main loop, keyboard handling
+│   ├── main.cpp               # Entry point: main loop, keyboard and mouse handling
 │   ├── file_utils.cpp         # Directory traversal, size calc, tree building
 │   ├── scan_controller.cpp    # Worker lifecycle, cancellation, generations
 │   ├── export_utils.cpp        # Export serialization and output replacement
@@ -189,6 +189,8 @@ main.cpp (event loop)
   ├── get_directory_size()    → file_utils.cpp   (cached recursive size)
   ├── print_directory_entries() → ui_utils.cpp   (renders bars + text)
   ├── confirm_popup()         → ui_utils.cpp     (modal yes/no)
+  ├── message_popup()         → ui_utils.cpp     (modal notice with OK)
+  ├── read_mouse() / key_at() → ui_utils.cpp     (mouse events; footer and header click targets)
   ├── bar_color_selection_popup() → ui_utils.cpp (color picker)
   ├── draw_footer()           → ui_utils.cpp     (keyboard shortcuts)
   └── draw_scan_status() → ui_utils.cpp (main-thread progress/status line)

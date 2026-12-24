@@ -477,7 +477,7 @@ static bool delete_with_confirmation(const EntryInfo& entry) {
         const auto result = move_to_trash(entry.full_path, error);
         if (result == TrashResult::moved) return true;
         if (result == TrashResult::failed) {
-            confirm_popup(std::string(text(Text::Error)) + ": " + error);
+            message_popup(std::string(text(Text::Error)) + ": " + error);
             return true;
         }
         if (!confirm_popup(text(Text::PermanentDeletePrompt) + name)) return false;
@@ -485,7 +485,7 @@ static bool delete_with_confirmation(const EntryInfo& entry) {
         return false;
     }
     if (const auto error = remove_permanently(entry.full_path))
-        confirm_popup(std::string(text(Text::Error)) + ": " + system_message(error));
+        message_popup(std::string(text(Text::Error)) + ": " + system_message(error));
     return true;
 }
 
@@ -1218,6 +1218,7 @@ int main(int argc, char* argv[]) {
     cbreak();
     keypad(stdscr, TRUE);
     curs_set(0);
+    enable_mouse();
 
     int bar_bg = colors.background;
     int bar_fg = colors.foreground;
@@ -1252,6 +1253,8 @@ int main(int argc, char* argv[]) {
     bool intent_reset_pages = false;
     std::string scan_notice;
     bool has_snapshot = false;
+    bool dragging_scrollbar = false;
+    std::filesystem::path clicked_path;
 
     int total_pages = 1;
     int current_page = 0;
@@ -1345,10 +1348,11 @@ int main(int argc, char* argv[]) {
             scan_notice = text(Text::ScanCancelledStatus);
 
         sync_terminal_size();
-        clear();
+        erase();
         getmaxyx(stdscr, rows, cols);
         const auto activity = async_scans.activity();
-        const bool show_scan_line = activity.busy || !scan_notice.empty();
+        // Quick scans finish unannounced so that the list does not jump under the pointer.
+        const bool show_scan_line = (activity.busy && activity.elapsed_seconds > 0.2) || !scan_notice.empty();
         const int list_start_row = show_scan_line ? 2 : 1;
         visible_rows = std::max(1, rows - 1 - footer_height(cols) - (show_scan_line ? 1 : 0));
         if (need_refresh) {
@@ -1372,7 +1376,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        clear();
+        erase();
         draw_header(cols, current_path, current_page, total_pages, sort_options,
                     active_filter, scan_result.matching_files);
         if (show_scan_line) {
@@ -1401,9 +1405,48 @@ int main(int argc, char* argv[]) {
                     !scan_result.diagnostics.empty(), active_filter, scan_result.matching_files);
         refresh();
         if (!running && !async_scans.busy()) break;
-        wtimeout(stdscr, async_scans.busy() ? 100 : -1);
+        wtimeout(stdscr, !async_scans.busy() ? -1 : show_scan_line ? 100 : 20);
         input = getch();
         if (input == ERR || !running) continue;
+        if (input == KEY_MOUSE) {
+            // Mouse actions select a row and then reuse the matching key below.
+            const auto mouse = read_mouse();
+            const int count = static_cast<int>(entries.size());
+            const int max_offset = std::max(0, count - visible_rows);
+            const int row = mouse.y - list_start_row;
+            const auto scroll_to = [&](int offset) {
+                scroll_offset = std::clamp(offset, 0, max_offset);
+                if (count > 0) selected = std::clamp(selected, scroll_offset,
+                    std::min(count, scroll_offset + visible_rows) - 1);
+            };
+            const auto drag_to_row = [&]() {
+                scroll_to(std::clamp(row, 0, visible_rows - 1) * max_offset / std::max(1, visible_rows - 1));
+            };
+            input = ERR;
+            if (mouse.kind == MouseKind::wheel_up) scroll_to(scroll_offset - 3);
+            else if (mouse.kind == MouseKind::wheel_down) scroll_to(scroll_offset + 3);
+            else if (mouse.kind == MouseKind::release) dragging_scrollbar = false;
+            else if (mouse.kind == MouseKind::move && dragging_scrollbar) drag_to_row();
+            else if (mouse.kind == MouseKind::press) {
+                const int index = scroll_offset + row;
+                dragging_scrollbar = max_offset > 0 && mouse.x == cols - 1 && row >= 0 && row < visible_rows;
+                if (dragging_scrollbar) {
+                    drag_to_row();
+                } else if (row >= 0 && row < visible_rows && index < count) {
+                    const auto& entry = entries[index];
+                    const bool same_entry = clicked_path == entry.full_path;
+                    selected = index;
+                    clicked_path = entry.full_path;
+                    const int branch = 2 + 5 * entry.depth;
+                    if (entry.type == "[RESTO_NEXT]" || entry.type == "[RESTO_PREV]") input = '\n';
+                    else if (entry.type == "[DIR] " && mouse.x >= branch && mouse.x < branch + 5) input = 'e';
+                    else if (mouse.double_click && same_entry) input = entry.type == "[DIR] " ? '\n' : ' ';
+                } else {
+                    input = key_at(mouse.x, mouse.y);
+                }
+            }
+            if (input == ERR) continue;
+        }
         switch (input) {
             case 'q':
             case 'Q':
@@ -1461,7 +1504,7 @@ int main(int argc, char* argv[]) {
                         std::string error;
                         std::filesystem::path target;
                         if (!resolve_directory_root(entry.full_path, current_path, target, error)) {
-                            confirm_popup(std::string(text(Text::NavigationError)) + error);
+                            message_popup(std::string(text(Text::NavigationError)) + error);
                         } else {
                             select_first_owner.clear();
                             select_last_owner.clear();
@@ -1495,7 +1538,7 @@ int main(int argc, char* argv[]) {
                         request_scan(target, {}, true, true, absolute_path);
                     }
                 }
-                if (!error.empty()) confirm_popup(std::string(text(Text::NavigationError)) + error);
+                if (!error.empty()) message_popup(std::string(text(Text::NavigationError)) + error);
                 break;
             }
             case 'o':
@@ -1506,7 +1549,7 @@ int main(int argc, char* argv[]) {
                     std::filesystem::path target;
                     if (!resolve_directory_root(std::filesystem::u8path(value), current_path,
                                                 target, error)) {
-                        confirm_popup(std::string(text(Text::NavigationError)) + error);
+                        message_popup(std::string(text(Text::NavigationError)) + error);
                     } else {
                         select_first_owner.clear();
                         select_last_owner.clear();
@@ -1527,7 +1570,7 @@ int main(int argc, char* argv[]) {
                 if (!entries.empty()) {
                     std::string error;
                     if (!open_path(entries[selected].full_path, error))
-                        confirm_popup(error);
+                        message_popup(error);
                 }
                 break;
             case 'e':
@@ -1616,10 +1659,10 @@ int main(int argc, char* argv[]) {
                         init_pair(2, curses_color(bar_fg), curses_color(bar_bg));
                         colors = {fg, bg};
                         if (!save_color_settings(config_path, colors, config_error))
-                            confirm_popup(std::string(text(Text::ConfigSaveWarning)) + config_error);
+                            message_popup(std::string(text(Text::ConfigSaveWarning)) + config_error);
                     }
                 } else {
-                    confirm_popup(text(Text::ColorsUnsupported));
+                    message_popup(text(Text::ColorsUnsupported));
                 }
                 break;
             case 'w':

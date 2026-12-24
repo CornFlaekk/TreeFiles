@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <climits>
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 
 void draw_terminal_border() {
     // Empty: header and footer now draw their own borders.
@@ -29,6 +31,85 @@ static std::string utf8_prefix(const std::string& value, size_t max_bytes) {
     std::string clipped = value.substr(0, prefix);
     if (max_bytes > 3 && prefix + 3 <= max_bytes) clipped += "...";
     return clipped;
+}
+
+static int display_width(const std::string& value) {
+    return static_cast<int>(std::count_if(value.begin(), value.end(), [](char character) {
+        return (static_cast<unsigned char>(character) & 0xc0) != 0x80;
+    }));
+}
+
+struct Hotspot {
+    int row;
+    int first_column;
+    int end_column;
+    int key;
+};
+// Rebuilt with every frame; the first match wins.
+static std::vector<Hotspot> hotspots;
+
+int key_at(int x, int y) {
+    for (const auto& spot : hotspots)
+        if (y == spot.row && x >= spot.first_column && x < spot.end_column) return spot.key;
+    return ERR;
+}
+
+void enable_mouse() {
+    mousemask(ALL_MOUSE_EVENTS | REPORT_MOUSE_POSITION, nullptr);
+    // Report presses at once; double clicks are recognized in read_mouse().
+    mouseinterval(0);
+}
+
+MouseInput read_mouse() {
+    static std::chrono::steady_clock::time_point last_press;
+    static int last_x = -1, last_y = -1;
+    MouseInput input;
+    MEVENT event;
+    if (getmouse(&event) != OK) return input;
+    input.x = event.x;
+    input.y = event.y;
+    if (event.bstate & BUTTON4_PRESSED) input.kind = MouseKind::wheel_up;
+    else if (event.bstate & BUTTON5_PRESSED) input.kind = MouseKind::wheel_down;
+    else if (event.bstate & BUTTON1_PRESSED) {
+        input.kind = MouseKind::press;
+        const auto now = std::chrono::steady_clock::now();
+        input.double_click = now - last_press < std::chrono::milliseconds(500) &&
+            event.y == last_y && std::abs(event.x - last_x) <= 1;
+        // A third quick press starts over instead of counting as another double click.
+        last_press = input.double_click ? std::chrono::steady_clock::time_point{} : now;
+        last_x = event.x;
+        last_y = event.y;
+    } else if (event.bstate & BUTTON1_RELEASED) input.kind = MouseKind::release;
+    // PDCurses reports movement without any button flag.
+    else if (event.bstate == 0 || (event.bstate & REPORT_MOUSE_POSITION)) input.kind = MouseKind::move;
+    return input;
+}
+
+// Position of a click inside a popup, or false for any other mouse event.
+static bool popup_click(WINDOW* win, int& x, int& y, bool& inside) {
+    const auto mouse = read_mouse();
+    if (mouse.kind != MouseKind::press) return false;
+    inside = wenclose(win, mouse.y, mouse.x);
+    x = mouse.x - getbegx(win);
+    y = mouse.y - getbegy(win);
+    return true;
+}
+
+// Index of the "Enter accepts, Esc cancels" segment at a column of the hint.
+static int hint_segment(const std::string& hint, int column) {
+    int segment = 0;
+    for (const char character : hint) {
+        if ((static_cast<unsigned char>(character) & 0xc0) == 0x80) continue;
+        if (column-- <= 0) return segment;
+        if (character == ',' || character == ';') ++segment;
+    }
+    return -1;
+}
+
+static void close_popup(WINDOW* win) {
+    delwin(win);
+    touchwin(stdscr);
+    refresh();
 }
 
 void sync_terminal_size() {
@@ -61,6 +142,7 @@ static std::string filter_summary(const FilterOptions& filter, size_t matching_f
 
 void draw_header(int cols, const std::filesystem::path& current_path, int page, int total_pages,
                  SortOptions sort, const FilterOptions& filter, size_t matching_files) {
+    hotspots.clear();
     // Top border
     draw_horizontal_line(0, 0, cols - 1, ACS_ULCORNER, ACS_HLINE, ACS_URCORNER);
 
@@ -83,8 +165,11 @@ void draw_header(int cols, const std::filesystem::path& current_path, int page, 
     const Text sort_text = sort.key == SortKey::size ? Text::SortSize
         : sort.key == SortKey::name ? Text::SortName : Text::SortMtime;
     std::string right_status = filter_summary(filter, matching_files);
+    const int filter_width = display_width(right_status);
     if (!right_status.empty()) right_status += " | ";
+    const int sort_start = display_width(right_status);
     right_status += std::string(text(Text::SortLabel)) + ": " + text(sort_text) + "/" + sort_order_name(sort.order);
+    const int sort_end = display_width(right_status);
     if (total_pages > 1)
         right_status += " | " + std::string(text(Text::Page)) + " " + std::to_string(page + 1) + "/" + std::to_string(total_pages);
     int right_x = cols - 3 - static_cast<int>(right_status.size());
@@ -94,11 +179,14 @@ void draw_header(int cols, const std::filesystem::path& current_path, int page, 
     }
     if (max_path_w > 0) {
         mvaddstr(0, path_x, path_str.c_str());
+        hotspots.push_back({0, path_x, path_x + display_width(path_str), 'o'});
     }
 
     if (right_x > path_x + 2) {
         mvaddch(0, right_x - 2, ACS_VLINE);
         mvaddstr(0, right_x, right_status.c_str());
+        hotspots.push_back({0, right_x, right_x + filter_width, '/'});
+        hotspots.push_back({0, right_x + sort_start, right_x + sort_end, 's'});
     }
 }
 
@@ -113,43 +201,77 @@ static const FooterSection sections[] = {
     {Text::System, {Text::ColorBinding, Text::SortBinding, Text::FilterBinding, Text::CancelScanBinding, Text::WarningsBinding, Text::RefreshBinding, Text::QuitBinding}},
 };
 
-// Build a flat string of bindings for a section
-static std::string section_bindings(const FooterSection& sec) {
-    std::string s;
-    for (size_t i = 0; i < sec.bindings.size(); ++i) {
-        if (i > 0) s += " ";
-        s += text(sec.bindings[i]);
-    }
-    return s;
-}
+struct FooterItem {
+    int line;
+    int column;
+    std::string label;
+    bool heading;
+};
 
-static bool wide_footer(int cols) {
-    if (cols <= 80) return false;
-    for (const auto& sec : sections)
-        if (static_cast<int>(section_bindings(sec).size()) > (cols - 4) / 3) return false;
-    return true;
-}
-
-static int count_content_lines(int cols) {
-    if (wide_footer(cols)) return 2;
-
-    // Narrow: one line per section (+ wrapping if needed)
-    int lines = 0;
-    for (auto& sec : sections) {
-        const int max_w = std::max(1, cols - 4);
-        const int header_width = static_cast<int>(std::strlen(text(sec.name))) + 2;
-        lines++;
-        int remaining = static_cast<int>(section_bindings(sec).size()) - std::max(1, max_w - header_width);
-        while (remaining > 0) {
-            lines++;
-            remaining -= std::max(1, max_w - 2);
+// Places headings and "[key] action" labels without splitting any of them.
+static std::vector<FooterItem> layout_footer(int cols, int& lines) {
+    std::vector<FooterItem> items;
+    lines = 0;
+    for (const auto& section : sections) {
+        const std::string heading = std::string(text(section.name)) + ": ";
+        items.push_back({lines, 2, heading, true});
+        int column = 2 + display_width(heading);
+        for (const Text binding : section.bindings) {
+            // One binding text may hold several labels, such as "[S] sort [T] order".
+            std::string rest = text(binding);
+            while (!rest.empty()) {
+                const size_t next = rest.find(" [");
+                const std::string label = rest.substr(0, next);
+                rest = next == std::string::npos ? std::string() : rest.substr(next + 1);
+                const int width = display_width(label);
+                if (column + width > cols - 2 && column > 4) {
+                    ++lines;
+                    column = 4;
+                }
+                items.push_back({lines, column, label, false});
+                column += width + 1;
+            }
         }
+        ++lines;
     }
-    return lines;
+    return items;
+}
+
+static int binding_key(const std::string& name) {
+    if (name == "Enter") return '\n';
+    if (name == "Bksp") return KEY_BACKSPACE;
+    if (name == "Spc") return ' ';
+    if (name == "Del") return KEY_DC;
+    if (name == "Esc") return 27;
+    if (name.size() == 1) return name[0] >= 'A' && name[0] <= 'Z' ? name[0] - 'A' + 'a' : name[0];
+    return ERR;
+}
+
+// "[N/P] page" gets one target per key; the rest of the label triggers the first
+// key, or the expand toggle where it is offered.
+static void add_binding_hotspots(int row, int column, const std::string& label) {
+    const size_t close = label.find(']', 2);
+    if (label.empty() || label[0] != '[' || close == std::string::npos) return;
+    const std::string keys = label.substr(1, close - 1);
+    int label_key = ERR;
+    size_t start = 0;
+    while (start < keys.size()) {
+        size_t end = keys.find('/', start + 1);
+        if (end == std::string::npos) end = keys.size();
+        const int key = binding_key(keys.substr(start, end - start));
+        if (label_key == ERR || key == 'e') label_key = key;
+        if (key != ERR)
+            hotspots.push_back({row, column + 1 + static_cast<int>(start),
+                                column + 1 + static_cast<int>(end), key});
+        start = end + 1;
+    }
+    if (label_key != ERR) hotspots.push_back({row, column, column + display_width(label), label_key});
 }
 
 int footer_height(int cols) {
-    return count_content_lines(cols) + 2; // content + separator + bottom
+    int lines = 0;
+    (void)layout_footer(cols, lines);
+    return lines + 2; // content + separator + bottom
 }
 
 void draw_scan_status(int row, int cols, const std::string& status) {
@@ -162,7 +284,8 @@ void draw_scan_status(int row, int cols, const std::string& status) {
 
 void draw_footer(int rows, int cols, int selected, int total_entries, double last_scan_ms,
                  bool scan_has_warnings, const FilterOptions& filter, size_t matching_files) {
-    int content_lines = count_content_lines(cols);
+    int content_lines = 0;
+    const auto items = layout_footer(cols, content_lines);
     int footer_start = rows - 2 - content_lines;
 
     // Top separator
@@ -183,62 +306,16 @@ void draw_footer(int rows, int cols, int selected, int total_entries, double las
     if (right_info.size() > static_cast<size_t>(std::max(0, cols - 4)))
         right_info = utf8_prefix(right_info, static_cast<size_t>(std::max(0, cols - 4)));
 
-    if (wide_footer(cols)) {
-        int row1 = footer_start + 1;
-        int row2 = footer_start + 2;
-
-        mvaddch(row1, 0, ACS_VLINE);
-        mvaddch(row2, 0, ACS_VLINE);
-        mvaddch(row1, cols - 1, ACS_VLINE);
-        mvaddch(row2, cols - 1, ACS_VLINE);
-
-        int sect_w = (cols - 4) / 3;
-        for (int s = 0; s < 3; ++s) {
-            int col = 2 + s * (sect_w + 1);
-
-            attron(A_BOLD);
-            mvaddstr(row1, col, text(sections[s].name));
-            attroff(A_BOLD);
-
-            if (s < 2) {
-                int mid = col + sect_w;
-                mvaddch(row1, mid, ACS_VLINE);
-            }
-
-            mvaddstr(row2, col, section_bindings(sections[s]).c_str());
-            if (s < 2) {
-                int mid = col + sect_w;
-                mvaddch(row2, mid, ACS_VLINE);
-            }
-        }
-    } else {
-        int row = footer_start + 1;
-        for (auto& sec : sections) {
-            mvaddch(row, 0, ACS_VLINE);
-            mvaddch(row, cols - 1, ACS_VLINE);
-
-            std::string header = std::string(text(sec.name)) + ": ";
-            attron(A_BOLD);
-            mvaddstr(row, 2, header.c_str());
-            attroff(A_BOLD);
-
-            int hdr_w = (int)header.size();
-            int max_w = std::max(1, cols - 4);
-            std::string binds = section_bindings(sec);
-            std::string first_line = binds.substr(0, std::max(1, max_w - hdr_w));
-            mvaddstr(row, 2 + hdr_w, first_line.c_str());
-
-            size_t pos = first_line.size();
-            while (pos < binds.size()) {
-                row++;
-                mvaddch(row, 0, ACS_VLINE);
-                mvaddch(row, cols - 1, ACS_VLINE);
-                std::string remnant = binds.substr(pos, std::max(1, max_w - 2));
-                mvaddstr(row, 4, remnant.c_str());
-                pos += remnant.size();
-            }
-            row++;
-        }
+    for (int line = 0; line < content_lines; ++line) {
+        mvaddch(footer_start + 1 + line, 0, ACS_VLINE);
+        mvaddch(footer_start + 1 + line, cols - 1, ACS_VLINE);
+    }
+    for (const auto& item : items) {
+        const int row = footer_start + 1 + item.line;
+        if (item.heading) attron(A_BOLD);
+        mvaddstr(row, item.column, item.label.c_str());
+        if (item.heading) attroff(A_BOLD);
+        else add_binding_hotspots(row, item.column, item.label);
     }
 
     // Bottom border with embedded scan/position info
@@ -358,6 +435,8 @@ void print_directory_entries(const std::vector<EntryInfo>& entries, int selected
         bool is_dir = (e.type == "[DIR] ");
 
         std::string tree_prefix = build_tree_prefix(entries, idx);
+        // The last dash of a directory shows its state and is where a click toggles it.
+        if (is_dir) tree_prefix.replace(tree_prefix.size() - 4, 3, e.expanded ? "\u25be" : "\u25b8");
         // Display width: tree chars are 1 column each, spaces are 1 column
         // Prefix: [1-char-bar + 4 spaces]*depth + [1-char-branch + 3 dashes + 1 space]
         int indent_width = 5 * (e.depth + 1);
@@ -415,64 +494,73 @@ void print_directory_entries(const std::vector<EntryInfo>& entries, int selected
     }
 }
 
-bool confirm_popup(const std::string& message) {
+// Returns the chosen option, or the last one when the popup is dismissed.
+static int option_popup(const std::string& message, const std::vector<const char*>& options) {
+    const int option_count = static_cast<int>(options.size());
+    // Start on the last option so that a stray Enter never confirms.
+    int selected = option_count - 1;
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
-    if (rows < 7 || cols < 28) return false;
+    if (rows < 7 || cols < 28) return selected;
     // Long names wrap: a window larger than the screen cannot be created.
     const int win_width = std::min(std::max((int)message.size() + 10, 28), cols);
     auto lines = wrap_utf8(message, static_cast<size_t>(win_width - 4));
     if ((int)lines.size() > rows - 6) lines.resize(rows - 6);
     const int options_row = std::max(1, (int)lines.size()) + 3;
     const int win_height = options_row + 3;
-    int starty = (rows - win_height) / 2;
-    int startx = (cols - win_width) / 2;
-    WINDOW* win = newwin(win_height, win_width, starty, startx);
-    if (!win) return false;
+    WINDOW* win = newwin(win_height, win_width, (rows - win_height) / 2, (cols - win_width) / 2);
+    if (!win) return selected;
     keypad(win, TRUE);
     box(win, 0, 0);
     for (size_t line = 0; line < lines.size(); ++line)
         mvwaddstr(win, 2 + static_cast<int>(line), 2, lines[line].c_str());
 
-    const char* options[2] = {text(Text::Yes), text(Text::No)};
-    // Start on "No" so that a stray Enter never confirms.
-    int selected = 1;
-
-    while (true) {
-        for (int i = 0; i < 2; ++i) {
-            int opt_x = (win_width / 2) - 8 + i * 10;
-            if (i == selected) {
-                wattron(win, A_REVERSE);
-                mvwprintw(win, options_row, opt_x, "%s", options[i]);
-                wattroff(win, A_REVERSE);
-            } else {
-                mvwprintw(win, options_row, opt_x, "%s", options[i]);
-            }
+    const int first_column = win_width / 2 - 5 * option_count + 2;
+    bool open = true;
+    while (open) {
+        for (int i = 0; i < option_count; ++i) {
+            if (i == selected) wattron(win, A_REVERSE);
+            mvwaddstr(win, options_row, first_column + i * 10, options[i]);
+            if (i == selected) wattroff(win, A_REVERSE);
         }
         wrefresh(win);
 
-        int ch = wgetch(win);
-        if (ch == KEY_LEFT || ch == 'h' || ch == '\t') {
-            selected = (selected + 1) % 2;
-        } else if (ch == KEY_RIGHT || ch == 'l') {
-            selected = (selected + 1) % 2;
+        const int ch = wgetch(win);
+        if (ch == KEY_MOUSE) {
+            int x = 0, y = 0;
+            bool inside = false;
+            if (!popup_click(win, x, y, inside) || !inside || y != options_row) continue;
+            for (int i = 0; i < option_count; ++i) {
+                const int column = first_column + i * 10;
+                if (x >= column && x < column + display_width(options[i])) {
+                    selected = i;
+                    open = false;
+                }
+            }
+        } else if (ch == KEY_LEFT || ch == 'h') {
+            selected = (selected + option_count - 1) % option_count;
+        } else if (ch == KEY_RIGHT || ch == 'l' || ch == '\t') {
+            selected = (selected + 1) % option_count;
         } else if (ch == '\n' || ch == KEY_ENTER) {
-            delwin(win);
-            touchwin(stdscr);
-            refresh();
-            return selected == 0;
+            open = false;
         } else if (ch == 'y' || ch == 'Y') {
-            delwin(win);
-            touchwin(stdscr);
-            refresh();
-            return true;
+            selected = 0;
+            open = false;
         } else if (ch == 'n' || ch == 'N' || ch == 27) {
-            delwin(win);
-            touchwin(stdscr);
-            refresh();
-            return false;
+            selected = option_count - 1;
+            open = false;
         }
     }
+    close_popup(win);
+    return selected;
+}
+
+bool confirm_popup(const std::string& message) {
+    return option_popup(message, {text(Text::Yes), text(Text::No)}) == 0;
+}
+
+void message_popup(const std::string& message) {
+    (void)option_popup(message, {" OK "});
 }
 
 void show_scan_diagnostics(const ScanResult& result) {
@@ -503,7 +591,13 @@ void show_scan_diagnostics(const ScanResult& result) {
         const std::string hint = std::string(text(Text::PressAnyKey)) + " (Esc)";
         mvwaddnstr(win, height - 2, 2, hint.c_str(), width - 4);
         wrefresh(win);
-        const int input = wgetch(win);
+        int input = wgetch(win);
+        if (input == KEY_MOUSE) {
+            const auto mouse = read_mouse();
+            if (mouse.kind == MouseKind::wheel_up) input = KEY_UP;
+            else if (mouse.kind == MouseKind::wheel_down) input = KEY_DOWN;
+            else if (mouse.kind != MouseKind::press) continue;
+        }
         if (input == KEY_UP || input == 'k') first = std::max(0, first - 1);
         else if (input == KEY_DOWN || input == 'j')
             first = std::min(std::max(0, static_cast<int>(lines.size()) - visible), first + 1);
@@ -634,6 +728,15 @@ bool prompt_for_path(std::string& utf8_path) {
         wint_t input = 0;
         const int kind = wget_wch(win, &input);
         if (kind == ERR) continue;
+        if (kind == KEY_CODE_YES && input == KEY_MOUSE) {
+            int x = 0, y = 0;
+            bool inside = false;
+            if (!popup_click(win, x, y, inside)) continue;
+            const int segment = y == 5 ? hint_segment(text(Text::PathPromptHint), x - 2) : -1;
+            if (!inside || segment == 1) break;
+            if (segment != 0) continue;
+            input = L'\n';
+        }
         if ((kind == KEY_CODE_YES && input == KEY_BACKSPACE) || input == 8 || input == 127) {
             if (!value.empty()) {
                 const wchar_t last = value.back();
@@ -708,6 +811,18 @@ bool prompt_for_filter(FilterOptions& filter) {
         wint_t input = 0;
         const int kind = wget_wch(win, &input);
         if (kind == ERR) continue;
+        if (kind == KEY_CODE_YES && input == KEY_MOUSE) {
+            int x = 0, y = 0;
+            bool inside = false;
+            if (!popup_click(win, x, y, inside)) continue;
+            const int segment = y == 7 ? hint_segment(text(Text::FilterHint), x - 2) : -1;
+            if (!inside || segment == 2) break;
+            if (segment == 0) active = 1 - active;
+            else if (y == 1 || y == 2) active = 0;
+            else if (y == 4 || y == 5) active = 1;
+            if (segment != 1) continue;
+            input = L'\n';
+        }
         if (kind == OK && input == 27) break;
         if (kind == OK && input == L'\t') {
             active = 1 - active;
@@ -740,66 +855,51 @@ bool prompt_for_filter(FilterOptions& filter) {
     return accepted;
 }
 
-std::pair<int, int> bar_color_selection_popup(int foreground, int background) {
+// Returns the chosen color index, or -1 when cancelled.
+static int choose_color(WINDOW* win, const char* title, int selected) {
     const std::array<const char*, 8> color_names = {
         text(Text::Black), text(Text::Red), text(Text::Green), text(Text::Yellow),
         text(Text::Blue), text(Text::Magenta), text(Text::Cyan), text(Text::White)
     };
-    int selected_bg = background;
-    int selected_fg = foreground;
-    int rows, cols;
-    getmaxyx(stdscr, rows, cols);
-
-    int win_height = 12, win_width = 28;
-    int starty = (rows - win_height) / 2;
-    int startx = (cols - win_width) / 2;
-    WINDOW* win = newwin(win_height, win_width, starty, startx);
-    keypad(win, TRUE);
-
-    box(win, 0, 0);
-    mvwprintw(win, 1, 2, "%s", text(Text::BackgroundColor));
-    while (true) {
-        for (int i = 0; i < (int)color_names.size(); ++i) {
-            if (i == selected_bg) {
-                wattron(win, A_REVERSE);
-                mvwprintw(win, 3 + i, 4, "%s", color_names[i]);
-                wattroff(win, A_REVERSE);
-            } else {
-                mvwprintw(win, 3 + i, 4, "%s", color_names[i]);
-            }
-        }
-        wrefresh(win);
-        int ch = wgetch(win);
-        if ((ch == KEY_UP || ch == 'k') && selected_bg > 0) selected_bg--;
-        else if ((ch == KEY_DOWN || ch == 'j') && selected_bg < (int)color_names.size() - 1) selected_bg++;
-        else if (ch == '\n' || ch == KEY_ENTER) break;
-        else if (ch == 27) { delwin(win); touchwin(stdscr); refresh(); return {-1, -1}; }
-    }
-
+    const int count = static_cast<int>(color_names.size());
     werase(win);
     box(win, 0, 0);
-    mvwprintw(win, 1, 2, "%s", text(Text::ForegroundColor));
+    mvwaddstr(win, 1, 2, title);
     while (true) {
-        for (int i = 0; i < (int)color_names.size(); ++i) {
-            if (i == selected_fg) {
-                wattron(win, A_REVERSE);
-                mvwprintw(win, 3 + i, 4, "%s", color_names[i]);
-                wattroff(win, A_REVERSE);
-            } else {
-                mvwprintw(win, 3 + i, 4, "%s", color_names[i]);
-            }
+        for (int i = 0; i < count; ++i) {
+            if (i == selected) wattron(win, A_REVERSE);
+            mvwaddstr(win, 3 + i, 4, color_names[i]);
+            if (i == selected) wattroff(win, A_REVERSE);
         }
         wrefresh(win);
-        int ch = wgetch(win);
-        if ((ch == KEY_UP || ch == 'k') && selected_fg > 0) selected_fg--;
-        else if ((ch == KEY_DOWN || ch == 'j') && selected_fg < (int)color_names.size() - 1) selected_fg++;
-        else if (ch == '\n' || ch == KEY_ENTER) break;
-        else if (ch == 27) { delwin(win); touchwin(stdscr); refresh(); return {-1, -1}; }
+        const int ch = wgetch(win);
+        if (ch == KEY_MOUSE) {
+            int x = 0, y = 0;
+            bool inside = false;
+            if (!popup_click(win, x, y, inside)) continue;
+            if (!inside) return -1;
+            if (y >= 3 && y < 3 + count) return y - 3;
+        }
+        else if ((ch == KEY_UP || ch == 'k') && selected > 0) selected--;
+        else if ((ch == KEY_DOWN || ch == 'j') && selected < count - 1) selected++;
+        else if (ch == '\n' || ch == KEY_ENTER) return selected;
+        else if (ch == 27) return -1;
     }
+}
 
-    delwin(win);
-    touchwin(stdscr);
-    refresh();
+std::pair<int, int> bar_color_selection_popup(int foreground, int background) {
+    int rows, cols;
+    getmaxyx(stdscr, rows, cols);
+    const int win_height = 12, win_width = 28;
+    if (rows < win_height || cols < win_width) return {-1, -1};
+    WINDOW* win = newwin(win_height, win_width, (rows - win_height) / 2, (cols - win_width) / 2);
+    if (!win) return {-1, -1};
+    keypad(win, TRUE);
+    const int selected_bg = choose_color(win, text(Text::BackgroundColor), background);
+    const int selected_fg = selected_bg < 0 ? -1
+        : choose_color(win, text(Text::ForegroundColor), foreground);
+    close_popup(win);
+    if (selected_fg < 0) return {-1, -1};
     return {selected_fg, selected_bg};
 }
 

@@ -4,6 +4,19 @@
 #include <string>
 #include "file_utils.h"
 
+enum class MouseKind { other, press, release, move, wheel_up, wheel_down };
+struct MouseInput {
+    MouseKind kind = MouseKind::other;
+    int x = -1;
+    int y = -1;
+    bool double_click = false;
+};
+void enable_mouse();
+// Reads the event announced by KEY_MOUSE.
+MouseInput read_mouse();
+// Key assigned to the header or footer text under the pointer, or ERR.
+int key_at(int x, int y);
+
 void draw_terminal_border();
 // Adopts a new terminal size after the user resizes the window.
 void sync_terminal_size();
@@ -16,6 +29,7 @@ int footer_height(int cols);
 void draw_scan_status(int row, int cols, const std::string& status);
 void print_directory_entries(const std::vector<EntryInfo>& entries, int selected, int scroll_offset, int visible_rows, int total_entries, int start_row = 1, int start_col = 2);
 bool confirm_popup(const std::string& message);
+void message_popup(const std::string& message);
 void show_scan_diagnostics(const ScanResult& result);
 bool prompt_for_path(std::string& utf8_path);
 bool prompt_for_filter(FilterOptions& filter);
