@@ -18,17 +18,19 @@ TreeFiles/
 ├── README.md
 ├── .gitignore
 ├── include/
-│   ├── file_utils.h           # EntryInfo struct, file system functions
+│   ├── file_utils.h           # EntryInfo, sorting and file system functions
 │   ├── scan_controller.h      # Managed asynchronous scans and progress
+│   ├── export_utils.h         # JSON/CSV report schema, serializers and atomic output
 │   ├── ui_utils.h             # TUI rendering functions
 │   ├── localization.h         # English/Spanish string catalog
-│   ├── settings.h             # Saved bar colors
+│   ├── settings.h             # Saved colors and app preferences
 │   ├── platform_utils.h       # Windows/Linux helpers and config location
 │   └── version.h              # Application version
 ├── src/
 │   ├── main.cpp               # Entry point: main loop, keyboard handling
 │   ├── file_utils.cpp         # Directory traversal, size calc, tree building
 │   ├── scan_controller.cpp    # Worker lifecycle, cancellation, generations
+│   ├── export_utils.cpp        # Export serialization and output replacement
 │   └── ui_utils.cpp           # TUI rendering: borders, bars, popups
 ├── tests/
 │   ├── test_human_readable_size.cpp
@@ -37,7 +39,8 @@ TreeFiles/
 │   ├── test_settings.cpp
 │   ├── test_localization.cpp
 │   ├── test_scan.cpp
-│   └── test_scan_controller.cpp
+│   ├── test_scan_controller.cpp
+│   └── test_export_utils.cpp
 ├── scripts/
 │   ├── run_interactive.sh     # tmux-based interactive testing
 │   ├── test_scenarios.sh      # Headless integration test scenarios
@@ -115,6 +118,12 @@ Each line is one event:
 | `CD <path>` | Change directory | `path` is the complete literal UTF-8 remainder, relative to `current_path` unless absolute |
 | `o` / `O` | Open path dialog | Interactive only; accepts relative or absolute paths and Escape cancels |
 | `r` / `R` / `REFRESH` | Refresh | Clear cached sizes and rescan the current root |
+| `SORT <key> <order>` | Sort | Set canonical sorting options, for example `SORT mtime asc` |
+| `S` / `T` | Sort shortcut | Cycle the key / toggle the order |
+| `FILTER <text>` | Filename filter | Set the query to the complete literal remainder; combines with the extension filter |
+| `EXT <extension>` | Extension filter | Set the final extension, with or without a leading dot |
+| `CLEAR_FILTER` | Clear filters | Clear both filter fields |
+| `/` / `F` | Filter shortcut | Open the two-field filter dialog / clear both filters |
 | `COLOR red blue` | Color setting | Save foreground/background using canonical English names |
 | `w` / `W` | Warnings | Show scan diagnostics (interactive); headless prints a diagnostic popup record |
 | `SCAN_START` | Async scan | Start a headless background scan; synchronous mode remains the default |
@@ -142,6 +151,8 @@ message: Delete "foo.txt"?
 Each frame contains:
 - `current_path`, `selected_index`, `scroll_offset`, `visible_rows`
 - `page_size` (default 30; configured with `--page-size N` in either mode)
+- `sort_key` (`size`, `name`, `mtime`) and `sort_order` (`asc`, `desc`)
+- `filter_text`, `filter_extension`, and `matching_files` (active filters are ANDed; name and extension comparisons fold ASCII case only)
 - `language` (default en; selected with `--lang en|es`)
 - `expanded_dirs` set
 - `last_scan_ms`, `bar_fg`, `bar_bg`
@@ -222,9 +233,13 @@ struct EntryInfo {
 - **Error handling:** Try/catch for filesystem operations, return 0/bool for failures.
 - **Scanning:** Use `ScanResult`/`ScanIssue`; never turn a filesystem error into a successful zero-byte size. Do not traverse symlinks or Windows directory junctions.
 - **Thread safety:** `std::mutex` guards the directory size cache and worker progress. `ScanController` owns and joins its C++17 worker; cancellation uses `std::atomic<bool>`. A worker must not call curses or mutate UI state. Async scans isolate pagination and defer cache writes until the main thread accepts the current generation.
+- **Sorting:** Sort real siblings before pagination. Keep name/path tie-breaks bytewise and deterministic; missing modification times stay last for either direction.
+- **Filtering:** Apply filename substring and final-extension filters to files and links before pagination at every displayed directory level. Keep directories visible as context, do not auto-expand them, and leave measured size totals independent of filters. Fold ASCII case only; compare non-ASCII UTF-8 bytes exactly.
+- **Export:** Keep JSON keys, CSV columns, canonical entry types and size status values language-independent. Export all direct children without pagination; directories carry aggregate sizes but are not expanded. Escape UTF-8/control characters correctly and replace output atomically only after serialization succeeds.
 - **Dependencies:** C++17 standard library + the platform's curses backend. Keep platform-specific APIs in `platform_utils.cpp`.
 - **Localization:** All UI strings go through `localization.h`. English is the default; Spanish is selected with `--lang es`. Keep headless protocol keys and persisted color names stable.
-- **Configuration:** `settings.cpp` reads/writes colors, replacing the config atomically through `platform_utils.cpp`. Always set `TREEFILES_CONFIG` to an owned fixture in integration tests.
+- **Configuration:** `settings.cpp` reads/writes app preferences, replacing `config.ini` atomically through `platform_utils.cpp`. Always set `TREEFILES_CONFIG` to an owned fixture in integration tests.
+- **Preferences:** One `config.ini` stores canonical colors, language (`en`/`es`) and positive `page_size`; defaults < saved config < CLI. Session overrides persist only with `--save-settings`; color saves must preserve saved language/page values.
 - **Paths:** Keep filesystem paths as `std::filesystem::path`; use `u8string()` for display and `u8path()` for UTF-8 input. Windows arguments come from the wide-character command line.
 - **Line endings:** `.gitattributes` enforces LF so Linux scripts work after a Windows checkout.
 
@@ -232,6 +247,7 @@ struct EntryInfo {
 
 - Unit tests go in `tests/test_<component>.cpp`. Each is a standalone executable returning 0 on success, non-zero on failure.
 - Asynchronous scan tests use deterministic callbacks/barriers rather than sleeps or oversized filesystem fixtures.
+- Export tests use real JSON/CSV parsers in platform integration tests, with serializer unit tests for control characters, Unicode, exact large integers, partial results and failed atomic replacement.
 - Use standard `assert()` for simple checks, or custom `check()` macros for descriptive output.
 - Integration scenarios in `scripts/test_scenarios.sh` (Linux) and `scripts/test_scenarios.ps1` (Windows) use headless mode with piped events. CTest runs the appropriate suite. `TREEFILES_BINARY` lets the Bash suite use an already-built binary.
 - Visual verification via `scripts/run_interactive.sh` and `screenshots/`.
