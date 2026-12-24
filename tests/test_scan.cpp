@@ -1,6 +1,7 @@
 #include "file_utils.h"
 #include "test_directory.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -72,6 +73,41 @@ static void test_unreadable_subdirectory_keeps_sibling_sizes() {
     CHECK(top && top->size == 10 && top->size_status == SizeStatus::partial);
     CHECK(result.status == ScanStatus::partial);
     CHECK(result.diagnostics.size() == 1 && result.diagnostics[0].path.filename() == "denied");
+}
+
+static void test_large_tree_matches_portable_measurement() {
+    // Wide enough to be shared among workers when native listings are available.
+    const fs::path root = test_directory.path / "large-tree";
+    std::uintmax_t expected = 0;
+    for (int outer = 0; outer < 60; ++outer) {
+        const fs::path folder = root / "top" / ("folder_" + std::to_string(outer)) / "nested";
+        fs::create_directories(folder);
+        write_file(folder / "data.bin", std::string(static_cast<size_t>(outer + 1), 'x'));
+        write_file(folder.parent_path() / "empty.bin", "");
+        expected += static_cast<std::uintmax_t>(outer + 1);
+    }
+    clear_dir_size_cache();
+    const auto native = scan_tree_entries(root, {}, 30);
+    ScanOptions portable_options;
+    portable_options.error_injector = [](const fs::path&, const std::string&) { return std::error_code{}; };
+    const auto portable = scan_tree_entries(root, {}, 30, portable_options);
+    for (const auto* result : {&native, &portable}) {
+        const auto* top = find_entry(*result, "top");
+        CHECK(result->status == ScanStatus::complete);
+        CHECK(top && top->size == expected && top->size_status == SizeStatus::complete);
+    }
+    CHECK(native.progress.bytes_processed == portable.progress.bytes_processed);
+    CHECK(native.progress.entries_processed == portable.progress.entries_processed);
+    CHECK(native.progress.directories_processed == portable.progress.directories_processed);
+
+    clear_dir_size_cache();
+    ScanOptions cancelled_options;
+    std::atomic<bool> cancel{false};
+    cancelled_options.is_cancelled = [&]() { return cancel.load(); };
+    cancelled_options.progress_callback = [&](const ScanProgress& progress) {
+        if (progress.directories_processed > 40) cancel = true;
+    };
+    CHECK(scan_tree_entries(root, {}, 30, cancelled_options).status == ScanStatus::cancelled);
 }
 
 static void test_root_error_is_reported_as_failure() {
@@ -374,6 +410,7 @@ int main() {
     fs::create_directories(test_directory.path);
     test_child_error_keeps_accessible_results();
     test_unreadable_subdirectory_keeps_sibling_sizes();
+    test_large_tree_matches_portable_measurement();
     test_root_error_is_reported_as_failure();
     test_links_are_listed_without_traversal();
     test_sorting_and_missing_modification_times();

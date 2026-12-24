@@ -9,6 +9,10 @@
 #include <vector>
 #include <unordered_map>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <thread>
+#include <system_error>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -169,6 +173,115 @@ static void record_issue(ScanResult& result, const fs::path& path,
     if (result.status == ScanStatus::complete) result.status = ScanStatus::partial;
 }
 
+static void store_directory_size(const fs::path& path, const DirectorySize& measured,
+                                 const ScanOptions& options, ScanResult& result) {
+    if (options.defer_cache_updates) {
+        result.pending_cache_updates.push_back({path, measured.bytes, measured.status});
+        return;
+    }
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    dir_size_cache[path] = measured;
+}
+
+// Measures a tree with native listings. The first directories are read on the
+// calling thread; larger trees are shared among workers. Callbacks and `result`
+// are only touched by the calling thread or under the queue lock.
+static DirectorySize measure_with_listings(const fs::path& root, const ScanOptions& options,
+                                           ScanResult& result) {
+    constexpr size_t parallel_threshold = 32;
+    DirectorySize measured;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<fs::path> pending{root};
+    size_t active = 0;
+    bool stopping = false;
+
+    // Reads one directory unlocked and publishes its totals. Expects the lock held.
+    const auto process_next = [&](std::unique_lock<std::mutex>& lock,
+                                  std::vector<DirectoryRecord>& records) {
+        const fs::path directory = std::move(pending.back());
+        pending.pop_back();
+        ++active;
+        lock.unlock();
+
+        bool opened = false;
+        const auto error = list_directory(directory, records, opened);
+        std::uintmax_t bytes = 0;
+        std::vector<fs::path> children;
+        for (const auto& record : records) {
+            if (record.kind == DirectoryRecordKind::file) bytes += record.size;
+            else if (record.kind == DirectoryRecordKind::directory)
+                children.push_back(directory / record.name);
+        }
+
+        lock.lock();
+        --active;
+        measured.bytes += bytes;
+        result.progress.bytes_processed += bytes;
+        result.progress.entries_processed += records.size();
+        result.progress.directories_processed += children.size();
+        result.progress.current_path = directory;
+        if (error) {
+            record_issue(result, directory, opened ? "iterator_increment" : "directory_open", error);
+            measured.status = !opened && directory == root
+                ? SizeStatus::unavailable : SizeStatus::partial;
+        }
+        for (auto& child : children) pending.push_back(std::move(child));
+    };
+    const auto finished = [&]() { return pending.empty() && active == 0; };
+
+    std::unique_lock<std::mutex> lock(mutex);
+    std::vector<DirectoryRecord> records;
+    while (!finished() && pending.size() < parallel_threshold) {
+        process_next(lock, records);
+        if (options.progress_callback) options.progress_callback(result.progress);
+        if (check_cancelled(options, result)) {
+            measured.status = SizeStatus::partial;
+            return measured;
+        }
+    }
+    if (finished()) return measured;
+
+    const auto work = [&]() {
+        std::vector<DirectoryRecord> worker_records;
+        std::unique_lock<std::mutex> worker_lock(mutex);
+        while (true) {
+            changed.wait(worker_lock, [&]() { return stopping || !pending.empty() || active == 0; });
+            if (stopping || pending.empty()) break;
+            process_next(worker_lock, worker_records);
+            changed.notify_all();
+        }
+        changed.notify_all();
+    };
+    std::vector<std::thread> workers;
+    const unsigned count = std::clamp(std::thread::hardware_concurrency(), 2u, 8u);
+    try {
+        for (unsigned index = 0; index < count; ++index) workers.emplace_back(work);
+    } catch (const std::system_error&) {
+        // Continue with the threads that did start, or on this one if none did.
+    }
+    while (!finished()) {
+        if (workers.empty()) process_next(lock, records);
+        else changed.wait_for(lock, std::chrono::milliseconds(50), finished);
+        // Callbacks may take other locks, so they run on a snapshot without ours.
+        const ScanProgress snapshot = result.progress;
+        lock.unlock();
+        if (options.progress_callback) options.progress_callback(snapshot);
+        const bool cancelled = options.is_cancelled && options.is_cancelled();
+        lock.lock();
+        if (cancelled) {
+            result.status = ScanStatus::cancelled;
+            measured.status = SizeStatus::partial;
+            break;
+        }
+    }
+    stopping = true;
+    lock.unlock();
+    changed.notify_all();
+    for (auto& worker : workers) worker.join();
+    return measured;
+}
+
 static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptions& options,
                                        ScanResult& result) {
     DirectorySize measured;
@@ -193,6 +306,12 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
     ++result.progress.directories_processed;
     report_progress(options, result, normalized);
     if (check_cancelled(options, result)) return measured;
+    if (!injectable && !options.file_size_reader && has_fast_directory_listing()) {
+        measured = measure_with_listings(normalized, options, result);
+        if (result.status != ScanStatus::cancelled && measured.status == SizeStatus::complete)
+            store_directory_size(normalized, measured, options, result);
+        return measured;
+    }
     std::error_code error = injected_error(options, normalized, "directory_open");
     fs::directory_iterator iterator;
     if (!error) iterator = fs::directory_iterator(normalized, fs::directory_options::none, error);
@@ -285,12 +404,8 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
         return measured;
     }
 
-    if (measured.status == SizeStatus::complete && !injectable && options.defer_cache_updates) {
-        result.pending_cache_updates.push_back({normalized, measured.bytes, measured.status});
-    } else if (measured.status == SizeStatus::complete && !injectable) {
-        std::lock_guard<std::mutex> lock(cache_mutex);
-        dir_size_cache[normalized] = measured;
-    }
+    if (measured.status == SizeStatus::complete && !injectable)
+        store_directory_size(normalized, measured, options, result);
     return measured;
 }
 

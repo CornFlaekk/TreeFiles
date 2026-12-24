@@ -192,6 +192,7 @@ int export_exit_code(ScanStatus status) {
     switch (status) {
         case ScanStatus::complete: return 0;
         case ScanStatus::partial: return 3;
+        case ScanStatus::cancelled:
         case ScanStatus::failed: return 1;
     }
     return 1;

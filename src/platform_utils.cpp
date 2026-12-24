@@ -160,3 +160,72 @@ bool is_directory_link(const std::filesystem::path& path) {
     return false;
 #endif
 }
+
+bool has_fast_directory_listing() {
+#ifdef _WIN32
+    return true;
+#else
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+// The extended prefix lifts the MAX_PATH limit; it needs an absolute, native path.
+static std::wstring extended_path(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto absolute_path = std::filesystem::absolute(path, error);
+    if (error) return path.native();
+    std::wstring value = absolute_path.lexically_normal().make_preferred().native();
+    if (value.rfind(L"\\\\?\\", 0) == 0 || value.rfind(L"\\\\.\\", 0) == 0) return value;
+    if (value.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + value.substr(2);
+    return L"\\\\?\\" + value;
+}
+#endif
+
+std::error_code list_directory(const std::filesystem::path& path,
+                               std::vector<DirectoryRecord>& records, bool& opened) {
+    records.clear();
+    opened = false;
+#ifdef _WIN32
+    std::wstring pattern = extended_path(path);
+    if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
+    pattern += L'*';
+
+    WIN32_FIND_DATAW data;
+    HANDLE handle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                     FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        // An empty volume root has no "." entry to return.
+        if (code == ERROR_FILE_NOT_FOUND) { opened = true; return {}; }
+        return std::error_code(static_cast<int>(code), std::system_category());
+    }
+    opened = true;
+    do {
+        const wchar_t* name = data.cFileName;
+        if (name[0] == L'.' && (name[1] == 0 || (name[1] == L'.' && name[2] == 0))) continue;
+        DirectoryRecord record;
+        record.name = name;
+        // For reparse points dwReserved0 holds the tag. Other tags, such as cloud
+        // files, behave like ordinary files and directories.
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            (data.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+             data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
+            record.kind = DirectoryRecordKind::link;
+        } else if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            record.kind = DirectoryRecordKind::directory;
+        } else {
+            record.size = (static_cast<std::uintmax_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        }
+        records.push_back(std::move(record));
+    } while (FindNextFileW(handle, &data));
+    const DWORD code = GetLastError();
+    FindClose(handle);
+    if (code != ERROR_NO_MORE_FILES)
+        return std::error_code(static_cast<int>(code), std::system_category());
+    return {};
+#else
+    (void)path;
+    return std::make_error_code(std::errc::function_not_supported);
+#endif
+}
