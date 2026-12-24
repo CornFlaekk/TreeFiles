@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <set>
 #include <map>
+#include <vector>
 #include <unordered_map>
 #include <mutex>
 #include <optional>
@@ -94,8 +95,8 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
     report_progress(options, result, normalized);
     if (check_cancelled(options, result)) return measured;
     std::error_code error = injected_error(options, normalized, "directory_open");
-    fs::recursive_directory_iterator iterator;
-    if (!error) iterator = fs::recursive_directory_iterator(normalized, fs::directory_options::none, error);
+    fs::directory_iterator iterator;
+    if (!error) iterator = fs::directory_iterator(normalized, fs::directory_options::none, error);
     if (error) {
         record_issue(result, normalized, "directory_open", error);
         measured.status = SizeStatus::unavailable;
@@ -106,8 +107,28 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
         return measured;
     }
 
-    const fs::recursive_directory_iterator end;
-    while (iterator != end) {
+    // Subdirectories are opened one by one: a recursive iterator ends the whole
+    // traversal at the first unreadable directory and would lose its siblings.
+    const fs::directory_iterator end;
+    std::vector<fs::path> pending;
+    while (true) {
+        if (iterator == end) {
+            if (pending.empty()) break;
+            const fs::path next = std::move(pending.back());
+            pending.pop_back();
+            if (check_cancelled(options, result)) {
+                measured.status = SizeStatus::partial;
+                return measured;
+            }
+            error = injected_error(options, next, "directory_open");
+            if (!error) iterator = fs::directory_iterator(next, fs::directory_options::none, error);
+            if (error) {
+                record_issue(result, next, "directory_open", error);
+                measured.status = SizeStatus::partial;
+                iterator = end;
+            }
+            continue;
+        }
         if (check_cancelled(options, result)) {
             measured.status = SizeStatus::partial;
             return measured;
@@ -121,7 +142,7 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
             record_issue(result, child, "entry_status", error);
             measured.status = SizeStatus::partial;
         } else if (fs::is_symlink(status) || is_directory_link(child)) {
-            iterator.disable_recursion_pending();
+            // Links are never followed.
         } else if (fs::is_regular_file(status)) {
             error = injected_error(options, child, "file_size");
             std::uintmax_t bytes = 0;
@@ -143,6 +164,7 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
             }
         } else if (fs::is_directory(status)) {
             ++result.progress.directories_processed;
+            pending.push_back(child);
         }
         report_progress(options, result, child);
         if (check_cancelled(options, result)) {
@@ -155,7 +177,7 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
         if (error) {
             record_issue(result, child, "iterator_increment", error);
             measured.status = SizeStatus::partial;
-            break;
+            iterator = end;
         }
     }
 

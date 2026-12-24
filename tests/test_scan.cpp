@@ -54,6 +54,25 @@ static void test_child_error_keeps_accessible_results() {
     CHECK(sub && sub->size == 11 && sub->size_status == SizeStatus::partial);
 }
 
+static void test_unreadable_subdirectory_keeps_sibling_sizes() {
+    const fs::path root = test_directory.path / "unreadable-subdirectory";
+    for (const char* name : {"a", "denied", "z"}) {
+        fs::create_directories(root / "top" / name / "deep");
+        write_file(root / "top" / name / "deep" / "data.bin", "12345");
+    }
+    ScanOptions options;
+    options.error_injector = [](const fs::path& path, const std::string& operation) {
+        if (path.filename() == "denied" && operation == "directory_open")
+            return std::make_error_code(std::errc::permission_denied);
+        return std::error_code{};
+    };
+    const auto result = scan_tree_entries(root, {}, 30, options);
+    const auto* top = find_entry(result, "top");
+    CHECK(top && top->size == 10 && top->size_status == SizeStatus::partial);
+    CHECK(result.status == ScanStatus::partial);
+    CHECK(result.diagnostics.size() == 1 && result.diagnostics[0].path.filename() == "denied");
+}
+
 static void test_root_error_is_reported_as_failure() {
     const fs::path root = test_directory.path / "root-error";
     fs::create_directories(root);
@@ -136,6 +155,7 @@ static void test_links_are_listed_without_traversal() {
 int main() {
     fs::create_directories(test_directory.path);
     test_child_error_keeps_accessible_results();
+    test_unreadable_subdirectory_keeps_sibling_sizes();
     test_root_error_is_reported_as_failure();
     test_links_are_listed_without_traversal();
     std::cout << "test_scan: PASS\n";

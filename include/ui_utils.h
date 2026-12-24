@@ -5,6 +5,8 @@
 #include "file_utils.h"
 
 void draw_terminal_border();
+// Adopts a new terminal size after the user resizes the window.
+void sync_terminal_size();
 void draw_header(int cols, const std::filesystem::path& current_path, int page, int total_pages);
 void draw_footer(int rows, int cols, int selected, int total_entries, double last_scan_ms,
                  bool scan_has_warnings = false);

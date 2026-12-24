@@ -591,7 +591,11 @@ int main(int argc, char* argv[]) {
         dump_current_frame();
 
         std::string event_line;
+        bool first_event = true;
         while (running && std::getline(std::cin, event_line)) {
+            // Windows PowerShell 5.1 prefixes piped input with a UTF-8 byte-order mark.
+            if (first_event && event_line.rfind("\xEF\xBB\xBF", 0) == 0) event_line.erase(0, 3);
+            first_event = false;
             if (event_line.empty() || event_line[0] == '#')
                 continue;
 
@@ -1027,6 +1031,7 @@ int main(int argc, char* argv[]) {
         if (!async_scans.busy() && scan_notice == text(Text::ScanCancelling))
             scan_notice = text(Text::ScanCancelledStatus);
 
+        sync_terminal_size();
         clear();
         getmaxyx(stdscr, rows, cols);
         const auto activity = async_scans.activity();

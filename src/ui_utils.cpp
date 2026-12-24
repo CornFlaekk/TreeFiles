@@ -31,6 +31,25 @@ static std::string utf8_prefix(const std::string& value, size_t max_bytes) {
     return clipped;
 }
 
+void sync_terminal_size() {
+#ifdef PDCURSES
+    // ncurses resizes stdscr by itself; PDCurses leaves it to the application.
+    if (is_termresized()) resize_term(0, 0);
+#endif
+}
+
+static std::vector<std::string> wrap_utf8(const std::string& value, size_t max_bytes) {
+    std::vector<std::string> lines;
+    for (size_t start = 0; start < value.size();) {
+        size_t end = std::min(value.size(), start + max_bytes);
+        while (end < value.size() && end > start + 1 &&
+               (static_cast<unsigned char>(value[end]) & 0xc0) == 0x80) --end;
+        lines.push_back(value.substr(start, end - start));
+        start = end;
+    }
+    return lines;
+}
+
 void draw_header(int cols, const std::filesystem::path& current_path, int page, int total_pages) {
     // Top border
     draw_horizontal_line(0, 0, cols - 1, ACS_ULCORNER, ACS_HLINE, ACS_URCORNER);
@@ -383,13 +402,21 @@ void print_directory_entries(const std::vector<EntryInfo>& entries, int selected
 bool confirm_popup(const std::string& message) {
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
-    int win_height = 7, win_width = std::max((int)message.size() + 10, 28);
+    if (rows < 7 || cols < 28) return false;
+    // Long names wrap: a window larger than the screen cannot be created.
+    const int win_width = std::min(std::max((int)message.size() + 10, 28), cols);
+    auto lines = wrap_utf8(message, static_cast<size_t>(win_width - 4));
+    if ((int)lines.size() > rows - 6) lines.resize(rows - 6);
+    const int options_row = std::max(1, (int)lines.size()) + 3;
+    const int win_height = options_row + 3;
     int starty = (rows - win_height) / 2;
     int startx = (cols - win_width) / 2;
     WINDOW* win = newwin(win_height, win_width, starty, startx);
+    if (!win) return false;
     keypad(win, TRUE);
     box(win, 0, 0);
-    mvwprintw(win, 2, 2, "%s", message.c_str());
+    for (size_t line = 0; line < lines.size(); ++line)
+        mvwaddstr(win, 2 + static_cast<int>(line), 2, lines[line].c_str());
 
     const char* options[2] = {text(Text::Yes), text(Text::No)};
     int selected = 0;
@@ -399,10 +426,10 @@ bool confirm_popup(const std::string& message) {
             int opt_x = (win_width / 2) - 8 + i * 10;
             if (i == selected) {
                 wattron(win, A_REVERSE);
-                mvwprintw(win, 4, opt_x, "%s", options[i]);
+                mvwprintw(win, options_row, opt_x, "%s", options[i]);
                 wattroff(win, A_REVERSE);
             } else {
-                mvwprintw(win, 4, opt_x, "%s", options[i]);
+                mvwprintw(win, options_row, opt_x, "%s", options[i]);
             }
         }
         wrefresh(win);
