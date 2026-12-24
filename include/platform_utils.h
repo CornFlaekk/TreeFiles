@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -23,11 +24,13 @@ bool replace_file(const std::filesystem::path& source, const std::filesystem::pa
 bool open_path(const std::filesystem::path& path, std::string& error);
 bool is_directory_link(const std::filesystem::path& path);
 
-enum class DirectoryRecordKind { file, directory, link };
+enum class DirectoryRecordKind { file, directory, link, other };
 struct DirectoryRecord {
     std::filesystem::path name;
     DirectoryRecordKind kind = DirectoryRecordKind::file;
     std::uintmax_t size = 0;
+    std::optional<std::filesystem::file_time_type> modified;
+    std::error_code error; // set when the entry itself could not be read
 };
 
 // Drive roots on Windows, such as C:\; empty elsewhere.
@@ -35,8 +38,6 @@ std::vector<std::filesystem::path> drive_roots();
 // Position of `needle` in `value`, or npos. Ignores case, and accents on Windows.
 size_t find_name_text(const std::string& value, const std::string& needle);
 
-// True when list_directory() can return types and sizes without opening each entry.
-bool has_fast_directory_listing();
 // Lists one directory. On error, `records` keeps what was read and `opened` tells
 // whether the directory could be opened at all. Safe to call from several threads.
 std::error_code list_directory(const std::filesystem::path& path,

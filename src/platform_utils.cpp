@@ -1,6 +1,7 @@
 #include "platform_utils.h"
 #include "localization.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -166,14 +167,6 @@ bool is_directory_link(const std::filesystem::path& path) {
 #endif
 }
 
-bool has_fast_directory_listing() {
-#ifdef _WIN32
-    return true;
-#else
-    return false;
-#endif
-}
-
 #ifdef _WIN32
 // Windows resolves the path itself because the standard library normalization
 // drops one of the two leading separators of a network path.
@@ -195,6 +188,20 @@ static std::wstring extended_path(const std::filesystem::path& path) {
     if (value.rfind(L"\\\\?\\", 0) == 0 || value.rfind(L"\\\\.\\", 0) == 0) return value;
     if (value.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + value.substr(2);
     return L"\\\\?\\" + value;
+}
+#endif
+
+#ifdef _WIN32
+static std::filesystem::file_time_type file_time(const FILETIME& value) {
+    using FileTime = std::filesystem::file_time_type;
+    // C++17 offers no conversion between clocks; both tick alike, so the whole
+    // seconds between their epochs are enough.
+    static const auto epoch_difference = std::chrono::round<std::chrono::seconds>(
+        FileTime::clock::now().time_since_epoch() - std::chrono::system_clock::now().time_since_epoch());
+    using Ticks = std::chrono::duration<std::int64_t, std::ratio<1, 10000000>>;
+    const Ticks since_1601((static_cast<std::int64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime);
+    const Ticks since_1970 = since_1601 - std::chrono::seconds(11644473600LL);
+    return FileTime(std::chrono::duration_cast<FileTime::duration>(since_1970) + epoch_difference);
 }
 #endif
 
@@ -222,6 +229,7 @@ std::error_code list_directory(const std::filesystem::path& path,
         if (name[0] == L'.' && (name[1] == 0 || (name[1] == L'.' && name[2] == 0))) continue;
         DirectoryRecord record;
         record.name = name;
+        record.modified = file_time(data.ftLastWriteTime);
         // For reparse points dwReserved0 holds the tag. Other tags, such as cloud
         // files, behave like ordinary files and directories.
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
@@ -255,6 +263,12 @@ std::error_code list_directory(const std::filesystem::path& path,
         else if (std::filesystem::is_regular_file(status)) {
             const auto size = entry->file_size(entry_error);
             if (!entry_error) record.size = size;
+        } else record.kind = DirectoryRecordKind::other;
+        record.error = entry_error;
+        if (record.kind != DirectoryRecordKind::link) {
+            std::error_code time_error;
+            const auto modified = entry->last_write_time(time_error);
+            if (!time_error) record.modified = modified;
         }
         records.push_back(std::move(record));
     }
