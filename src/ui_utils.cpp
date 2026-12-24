@@ -190,121 +190,68 @@ void draw_header(int cols, const std::filesystem::path& current_path, int page, 
     }
 }
 
-struct FooterSection {
-    Text name;
-    std::vector<Text> bindings;
-};
-
-static const FooterSection sections[] = {
-    {Text::Navigation, {Text::MoveBinding, Text::PageBinding, Text::EnterDirectoryBinding, Text::ParentDirectoryBinding}},
-    {Text::Actions, {Text::ExpandBinding, Text::OpenBinding, Text::DeleteBinding, Text::ChangeRootBinding}},
-    {Text::System, {Text::ColorBinding, Text::SortBinding, Text::FilterBinding, Text::CancelScanBinding, Text::WarningsBinding, Text::RefreshBinding, Text::QuitBinding, Text::LessBinding}},
-};
-
-static bool footer_all_shortcuts = false;
+static FooterTarget footer_target = FooterTarget::none;
+static bool footer_filtered = false;
 static bool footer_warnings = false;
 
-void set_footer_mode(bool all_shortcuts, bool show_warnings) {
-    footer_all_shortcuts = all_shortcuts;
-    footer_warnings = show_warnings;
+void set_footer_context(FooterTarget target, bool filtered, bool warnings) {
+    footer_target = target;
+    footer_filtered = filtered;
+    footer_warnings = warnings;
 }
 
-struct FooterItem {
-    int line;
-    int column;
-    std::string label;
-    bool heading;
+struct Shortcut {
+    std::string key_name;
+    const char* action;
+    int key;
 };
 
-// Places headings and "[key] action" labels without splitting any of them.
-static std::vector<FooterItem> layout_footer(int cols, int& lines) {
-    std::vector<FooterItem> items;
-    lines = 0;
-    if (!footer_all_shortcuts) {
-        int column = 2;
-        const auto add = [&](const std::string& label) {
-            const int width = display_width(label);
-            if (column + width > cols - 2 && column > 2) {
-                ++lines;
-                column = 2;
-            }
-            items.push_back({lines, column, label, false});
-            column += width + 1;
-        };
-        const std::string sort = text(Text::SortBinding);
-        const std::string filter = text(Text::FilterBinding);
-        add(text(Text::EnterDirectoryBinding));
-        add(text(Text::ParentDirectoryBinding));
-        add(text(Text::OpenBinding));
-        add(text(Text::DeleteBinding));
-        add(sort.substr(0, sort.find(" [")));
-        add(filter.substr(0, filter.find(" [")));
-        if (footer_warnings) add(text(Text::WarningsBinding));
-        add(text(Text::QuitBinding));
-        add(text(Text::MoreBinding));
-        ++lines;
-        return items;
-    }
-    for (const auto& section : sections) {
-        const std::string heading = std::string(text(section.name)) + ": ";
-        items.push_back({lines, 2, heading, true});
-        int column = 2 + display_width(heading);
-        for (const Text binding : section.bindings) {
-            // One binding text may hold several labels, such as "[S] sort [T] order".
-            std::string rest = text(binding);
-            while (!rest.empty()) {
-                const size_t next = rest.find(" [");
-                const std::string label = rest.substr(0, next);
-                rest = next == std::string::npos ? std::string() : rest.substr(next + 1);
-                const int width = display_width(label);
-                if (column + width > cols - 2 && column > 4) {
-                    ++lines;
-                    column = 4;
-                }
-                items.push_back({lines, column, label, false});
-                column += width + 1;
-            }
-        }
-        ++lines;
-    }
-    return items;
+static int shortcut_width(const Shortcut& shortcut) {
+    return display_width(shortcut.key_name) + 3 + display_width(shortcut.action);
 }
 
-static int binding_key(const std::string& name) {
-    if (name == "Enter") return '\n';
-    if (name == "Bksp") return KEY_BACKSPACE;
-    if (name == "Spc") return ' ';
-    if (name == "Del") return KEY_DC;
-    if (name == "Esc") return 27;
-    if (name.size() == 1) return name[0] >= 'A' && name[0] <= 'Z' ? name[0] - 'A' + 'a' : name[0];
-    return ERR;
-}
-
-// "[N/P] page" gets one target per key; the rest of the label triggers the first
-// key, or the expand toggle where it is offered.
-static void add_binding_hotspots(int row, int column, const std::string& label) {
-    const size_t close = label.find(']', 2);
-    if (label.empty() || label[0] != '[' || close == std::string::npos) return;
-    const std::string keys = label.substr(1, close - 1);
-    int label_key = ERR;
-    size_t start = 0;
-    while (start < keys.size()) {
-        size_t end = keys.find('/', start + 1);
-        if (end == std::string::npos) end = keys.size();
-        const int key = binding_key(keys.substr(start, end - start));
-        if (label_key == ERR || key == 'e') label_key = key;
-        if (key != ERR)
-            hotspots.push_back({row, column + 1 + static_cast<int>(start),
-                                column + 1 + static_cast<int>(end), key});
-        start = end + 1;
+// Buttons for the current selection, always on one line so that the list never
+// moves. The help popup keeps whatever does not fit.
+static std::vector<Shortcut> footer_shortcuts(int cols) {
+    std::vector<Shortcut> shortcuts;
+    if (footer_target != FooterTarget::none) {
+        const Text action = footer_target == FooterTarget::directory ? Text::EnterAction
+            : footer_target == FooterTarget::file ? Text::OpenAction : Text::MoreEntriesAction;
+        shortcuts.push_back({text(Text::KeyEnter), text(action), '\n'});
     }
-    if (label_key != ERR) hotspots.push_back({row, column, column + display_width(label), label_key});
+    shortcuts.push_back({text(Text::KeyBackspace), text(Text::ParentAction), KEY_BACKSPACE});
+    if (footer_target == FooterTarget::directory || footer_target == FooterTarget::file)
+        shortcuts.push_back({text(Text::KeyDelete), text(Text::DeleteAction), KEY_DC});
+    shortcuts.push_back({"S", text(Text::SortAction), 's'});
+    shortcuts.push_back({"/", text(Text::SearchAction), '/'});
+    if (footer_filtered) shortcuts.push_back({"F", text(Text::ClearSearchAction), 'f'});
+    if (footer_warnings) shortcuts.push_back({"W", text(Text::WarningsAction), 'w'});
+    shortcuts.push_back({"?", text(Text::HelpAction), '?'});
+    shortcuts.push_back({"Q", text(Text::QuitAction), 'q'});
+
+    const auto total_width = [&] {
+        int width = 2 * (static_cast<int>(shortcuts.size()) - 1);
+        for (const auto& shortcut : shortcuts) width += shortcut_width(shortcut);
+        return width;
+    };
+    // Least needed first.
+    for (const int key : {int('s'), int('q'), int('w'), int('/'), int('f'), KEY_DC, KEY_BACKSPACE, int('\n')}) {
+        if (total_width() <= cols - 4) break;
+        shortcuts.erase(std::remove_if(shortcuts.begin(), shortcuts.end(),
+            [key](const Shortcut& shortcut) { return shortcut.key == key; }), shortcuts.end());
+    }
+    return shortcuts;
 }
 
-int footer_height(int cols) {
-    int lines = 0;
-    (void)layout_footer(cols, lines);
-    return lines + 2; // content + separator + bottom
+static void draw_shortcut(WINDOW* win, int row, int column, const Shortcut& shortcut, int key_width = 0) {
+    wattron(win, A_REVERSE);
+    mvwaddstr(win, row, column, (" " + shortcut.key_name + " ").c_str());
+    wattroff(win, A_REVERSE);
+    mvwaddstr(win, row, column + std::max(key_width, display_width(shortcut.key_name)) + 3, shortcut.action);
+}
+
+int footer_height() {
+    return 3; // separator + buttons + bottom
 }
 
 void draw_scan_status(int row, int cols, const std::string& status) {
@@ -315,15 +262,15 @@ void draw_scan_status(int row, int cols, const std::string& status) {
     if (!clipped.empty()) mvaddnstr(row, 1, clipped.c_str(), static_cast<int>(clipped.size()));
     const std::string cancel = text(Text::CancelScanBinding);
     const size_t position = clipped.find(cancel);
-    if (position != std::string::npos)
-        add_binding_hotspots(row, 1 + display_width(clipped.substr(0, position)), cancel);
+    if (position != std::string::npos) {
+        const int column = 1 + display_width(clipped.substr(0, position));
+        hotspots.push_back({row, column, column + display_width(cancel), 27});
+    }
 }
 
 void draw_footer(int rows, int cols, int selected, int total_entries, double last_scan_ms,
                  bool scan_has_warnings, const FilterOptions& filter, size_t matching_files) {
-    int content_lines = 0;
-    const auto items = layout_footer(cols, content_lines);
-    int footer_start = rows - 2 - content_lines;
+    const int footer_start = rows - footer_height();
 
     // Top separator
     draw_horizontal_line(footer_start, 0, cols - 1, ACS_LTEE, ACS_HLINE, ACS_RTEE);
@@ -343,16 +290,15 @@ void draw_footer(int rows, int cols, int selected, int total_entries, double las
     if (right_info.size() > static_cast<size_t>(std::max(0, cols - 4)))
         right_info = utf8_prefix(right_info, static_cast<size_t>(std::max(0, cols - 4)));
 
-    for (int line = 0; line < content_lines; ++line) {
-        mvaddch(footer_start + 1 + line, 0, ACS_VLINE);
-        mvaddch(footer_start + 1 + line, cols - 1, ACS_VLINE);
-    }
-    for (const auto& item : items) {
-        const int row = footer_start + 1 + item.line;
-        if (item.heading) attron(A_BOLD);
-        mvaddstr(row, item.column, item.label.c_str());
-        if (item.heading) attroff(A_BOLD);
-        else add_binding_hotspots(row, item.column, item.label);
+    const int button_row = footer_start + 1;
+    mvaddch(button_row, 0, ACS_VLINE);
+    mvaddch(button_row, cols - 1, ACS_VLINE);
+    int column = 2;
+    for (const auto& shortcut : footer_shortcuts(cols)) {
+        const int width = shortcut_width(shortcut);
+        draw_shortcut(stdscr, button_row, column, shortcut);
+        hotspots.push_back({button_row, column, column + width, shortcut.key});
+        column += width + 2;
     }
 
     // Bottom border with embedded scan/position info
@@ -598,6 +544,116 @@ bool confirm_popup(const std::string& message) {
 
 void message_popup(const std::string& message) {
     (void)option_popup(message, {" OK "});
+}
+
+int show_help() {
+    // Entries without a key name are headings; those without a key cannot be run.
+    const std::vector<Shortcut> lines = {
+        {"", text(Text::HelpMoving), ERR},
+        {"↑ ↓", text(Text::MoveAction), ERR},
+        {text(Text::KeyPages), text(Text::ScreenAction), ERR},
+        {text(Text::KeyEnds), text(Text::EndsAction), ERR},
+        {text(Text::KeyBackspace), text(Text::ParentAction), KEY_BACKSPACE},
+        {"O", text(Text::ChangeRootAction), 'o'},
+        {"N", text(Text::NextPageAction), 'n'},
+        {"P", text(Text::PreviousPageAction), 'p'},
+        {"Q", text(Text::QuitAction), 'q'},
+        {"", "", ERR},
+        {"", text(Text::HelpItems), ERR},
+        {text(Text::KeyEnter), text(footer_target == FooterTarget::file ? Text::OpenAction
+            : footer_target == FooterTarget::page ? Text::MoreEntriesAction : Text::EnterAction), '\n'},
+        {"→", text(Text::UnfoldAction), KEY_RIGHT},
+        {"←", text(Text::FoldAction), KEY_LEFT},
+        {text(Text::KeySpace), text(Text::OpenWithSystemAction), ' '},
+        {text(Text::KeyDelete), text(Text::DeleteAction), KEY_DC},
+        {"", "", ERR},
+        {"", text(Text::HelpList), ERR},
+        {"S", text(Text::SortAction), 's'},
+        {"T", text(Text::ReverseAction), 't'},
+        {"/", text(Text::SearchAction), '/'},
+        {"F", text(Text::ClearSearchAction), 'f'},
+        {"R", text(Text::RefreshAction), 'r'},
+        {"W", text(Text::WarningsAction), 'w'},
+        {"B", text(Text::ColorAction), 'b'},
+    };
+    const std::string hint = text(Text::HelpHint);
+    int key_width = 0, action_width = 0;
+    for (const auto& line : lines) {
+        key_width = std::max(key_width, display_width(line.key_name));
+        action_width = std::max(action_width, display_width(line.action));
+    }
+    const int widest = key_width + 3 + action_width;
+
+    int rows = 0, cols = 0;
+    getmaxyx(stdscr, rows, cols);
+    const int count = static_cast<int>(lines.size());
+    // One column when it fits; otherwise two, split at the second heading.
+    const bool two_columns = rows < count + 5 && cols >= 2 * widest + 7;
+    const int split = two_columns ? 10 : count;
+    const int content = two_columns ? count - split : count;
+    const int visible = std::min(content, rows - 5);
+    const int width = std::min(cols, std::max((two_columns ? 2 * widest + 3 : widest) + 4, display_width(hint) + 4));
+    if (visible < 1 || width < widest + 4) return ERR;
+    WINDOW* win = newwin(visible + 4, width, (rows - visible - 4) / 2, (cols - width) / 2);
+    if (!win) return ERR;
+    keypad(win, TRUE);
+
+    int first = 0;
+    int chosen = ERR;
+    while (true) {
+        werase(win);
+        box(win, 0, 0);
+        mvwaddstr(win, 0, 2, (" " + std::string(text(Text::HelpAction)) + " ").c_str());
+        for (int index = 0; index < count; ++index) {
+            const int row = (index < split ? index : index - split) - first;
+            const int column = index < split ? 2 : widest + 5;
+            if (row < 0 || row >= visible) continue;
+            if (!lines[index].key_name.empty()) {
+                draw_shortcut(win, row + 1, column, lines[index], key_width);
+            } else {
+                wattron(win, A_BOLD);
+                mvwaddstr(win, row + 1, column, lines[index].action);
+                wattroff(win, A_BOLD);
+            }
+        }
+        mvwaddstr(win, visible + 2, 2, utf8_prefix(hint, static_cast<size_t>(width - 4)).c_str());
+        wrefresh(win);
+
+        wint_t character = 0;
+        const int kind = wget_wch(win, &character);
+        if (kind == ERR) continue;
+        int input = static_cast<int>(character);
+        if (kind == KEY_CODE_YES && input == KEY_MOUSE) {
+            const auto mouse = read_mouse();
+            if (mouse.kind == MouseKind::wheel_up) input = KEY_UP;
+            else if (mouse.kind == MouseKind::wheel_down) input = KEY_DOWN;
+            else if (mouse.kind == MouseKind::press) {
+                if (!wenclose(win, mouse.y, mouse.x)) break;
+                const int row = mouse.y - getbegy(win) - 1 + first;
+                const int x = mouse.x - getbegx(win);
+                const bool second = two_columns && x >= widest + 5;
+                const int index = row + (second ? split : 0);
+                const int column = second ? widest + 5 : 2;
+                if (row < first || row >= first + visible || index >= (second ? count : split) ||
+                    x < column || x >= column + widest || lines[index].key == ERR) continue;
+                chosen = lines[index].key;
+                break;
+            } else continue;
+        }
+        if (input == KEY_UP) first = std::max(0, first - 1);
+        else if (input == KEY_DOWN) first = std::min(content - visible, first + 1);
+        else if (input == 27 || input == '?') break;
+        else {
+            if (input == KEY_ENTER) input = '\n';
+            if (input == 8 || input == 127) input = KEY_BACKSPACE;
+            if (input >= 'A' && input <= 'Z') input += 'a' - 'A';
+            for (const auto& line : lines)
+                if (line.key != ERR && line.key == input) chosen = input;
+            if (chosen != ERR) break;
+        }
+    }
+    close_popup(win);
+    return chosen;
 }
 
 void show_scan_diagnostics(const ScanResult& result) {

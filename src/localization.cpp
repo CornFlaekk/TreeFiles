@@ -6,8 +6,7 @@ namespace {
 bool spanish = false;
 constexpr size_t text_count = static_cast<size_t>(Text::Count);
 const std::array<const char*, text_count> english = {
-    "Previous", "Next", "Page", "Navigate", "Actions", "System",
-    "[j/k] move", "[N/P] page", "[h/l/E] fold", "[Spc] open", "[Del] delete", "[B] color", "[Q] quit",
+    "Previous", "Next", "Page",
     "Scan", " Yes ", " No ", "Bar BACKGROUND color:", "Bar TEXT color:",
     "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White",
     "Delete", "Error", "Colors are not supported by this terminal.",
@@ -35,8 +34,8 @@ const std::array<const char*, text_count> english = {
     "Unknown option: ", "Use --help for usage.", "Not a readable directory: ",
     "Cannot read color settings: ", "Cannot save color settings: ",
     "Cannot open this path", "Cannot run xdg-open: ", "bytes", "Invalid COLOR event.",
-    "[W] warnings", "Scan completed with omitted items", "Scan diagnostics", "Press any key",
-    "partial", "unavailable", "[R] refresh", "[Enter] enter", "[Bksp] parent", "[O] path",
+    "Scan completed with omitted items", "Scan diagnostics", "Press any key",
+    "partial", "unavailable",
     "Directory path (relative to the current root or absolute):", "Enter accepts, Esc cancels",
     "Cannot change directory: ", "Scanning", "Cancelling scan", "Replacing scan",
     "showing previous snapshot", "directories", "entries", "bytes",
@@ -44,17 +43,22 @@ const std::array<const char*, text_count> english = {
     "[Esc] cancel scan",
     "--sort requires size, name, or mtime.",
     "--order requires asc or desc.", "Invalid SORT event.",
-    "[S] sort [T] order", "Sort", "size", "name", "mtime",
-    "[?] more", "[?] fewer",    "[/] filter [F] clear filter", "Filter", "Filename contains:", "Extension:", "Tab changes field; Enter applies; Esc cancels",
+    "Sort", "size", "name", "mtime",
+    "Filter", "Filename contains:", "Extension:", "Tab changes field; Enter applies; Esc cancels",
     "--filter requires a value.", "--ext requires a value.", "Invalid filter event.",
     "--export requires json or csv.", "--export cannot be combined with --headless or --save-settings.",
     "--export requires exactly one directory argument.", "CSV export requires --output PATH.",
     "Invalid or duplicate export option.", "Cannot write export output: ",
-    "Move to the Recycle Bin", "It cannot go to the Recycle Bin. Delete PERMANENTLY"
+    "Move to the Recycle Bin", "It cannot go to the Recycle Bin. Delete PERMANENTLY",
+    "Enter", "Backspace", "Space", "Del", "PgUp PgDn", "Home End",
+    "Go in", "Open", "See more", "Go up", "Delete", "Sort", "Search",
+    "Clear search", "Warnings", "Help", "Quit",
+    "Moving around", "Files and folders", "List", "Click an option or press its key. Esc closes",
+    "Move", "Previous or next screen", "Start or end", "Unfold folder", "Fold folder", "Go to another path", "Next page",
+    "Previous page", "Open with its program", "Reverse the order", "Measure again", "Bar color"
 };
 const std::array<const char*, text_count> spanish_text = {
-    "Anterior", "Siguiente", "Pag", "Navegar", "Acciones", "Sistema",
-    "[j/k] mover", "[N/P] pag", "[h/l/E] exp", "[Spc] abrir", "[Del] borrar", "[B] color", "[Q] salir",
+    "Anterior", "Siguiente", "Pag",
     "Escaneo", " S\u00ed ", " No ", "Color de FONDO barra:", "Color de TEXTO barra:",
     "Negro", "Rojo", "Verde", "Amarillo", "Azul", "Magenta", "Cian", "Blanco",
     "Borrar", "Error", "Colores no soportados en esta terminal.",
@@ -82,22 +86,28 @@ const std::array<const char*, text_count> spanish_text = {
     "Opci\u00f3n desconocida: ", "Usa --help para ver la ayuda.", "No se puede leer el directorio: ",
     "No se pueden leer los colores guardados: ", "No se pueden guardar los colores: ",
     "No se puede abrir esta ruta", "No se puede ejecutar xdg-open: ", "bytes", "Evento COLOR no v\u00e1lido.",
-    "[W] avisos", "Escaneo terminado con elementos omitidos", "Diagn\u00f3sticos del escaneo", "Pulsa cualquier tecla",
-    "parcial", "no disponible", "[R] actualizar", "[Enter] entrar", "[Bksp] padre", "[O] ruta",
-    "Ruta del directorio (relativa a la ra\u00edz actual o absoluta):", "Enter acepta, Esc cancela",
+    "Escaneo terminado con elementos omitidos", "Diagn\u00f3sticos del escaneo", "Pulsa cualquier tecla",
+    "parcial", "no disponible",
+    "Ruta del directorio (relativa a la ra\u00edz actual o absoluta):", "Intro acepta, Esc cancela",
     "No se puede cambiar de directorio: ", "Escaneando", "Cancelando escaneo", "Reemplazando escaneo",
     "mostrando la vista anterior", "directorios", "elementos", "bytes",
     "Borrar est\u00e1 deshabilitado durante el escaneo", "Escaneo cancelado", "Fall\u00f3 el escaneo; se conserva la vista anterior",
     "[Esc] cancelar escaneo",
     "--sort requiere size, name o mtime.",
     "--order requiere asc o desc.", "Evento SORT no v\u00e1lido.",
-    "[S] ordenar [T] sentido", "Orden", "tama\u00f1o", "nombre", "fecha",
-    "[?] m\u00e1s", "[?] menos",    "[/] filtrar [F] quitar filtro", "Filtro", "El nombre contiene:", "Extensi\u00f3n:", "Tab cambia el campo; Enter aplica; Esc cancela",
+    "Orden", "tama\u00f1o", "nombre", "fecha",
+    "Filtro", "El nombre contiene:", "Extensi\u00f3n:", "Tab cambia el campo; Intro aplica; Esc cancela",
     "--filter requiere un valor.", "--ext requiere un valor.", "Evento de filtro no v\u00e1lido.",
     "--export requiere json o csv.", "--export no se puede combinar con --headless o --save-settings.",
     "--export requiere exactamente un directorio.", "La exportaci\u00f3n CSV requiere --output RUTA.",
     "Opci\u00f3n de exportaci\u00f3n no v\u00e1lida o duplicada.", "No se pudo escribir la exportaci\u00f3n: ",
-    "Mover a la papelera", "No cabe en la papelera o no la admite. Borrar PARA SIEMPRE"
+    "Mover a la papelera", "No cabe en la papelera o no la admite. Borrar PARA SIEMPRE",
+    "Intro", "Retroceso", "Espacio", "Supr", "Re P\u00e1g Av P\u00e1g", "Inicio Fin",
+    "Entrar", "Abrir", "Ver m\u00e1s", "Subir", "Borrar", "Ordenar", "Buscar",
+    "Quitar b\u00fasqueda", "Avisos", "Ayuda", "Salir",
+    "Moverse", "Archivos y carpetas", "Lista", "Pulsa una opci\u00f3n o su tecla. Esc cierra",
+    "Mover", "Pantalla anterior o siguiente", "Principio o final", "Desplegar carpeta", "Recoger carpeta", "Ir a otra ruta", "P\u00e1gina siguiente",
+    "P\u00e1gina anterior", "Abrir con su programa", "Invertir el orden", "Volver a medir", "Color de las barras"
 };
 }
 

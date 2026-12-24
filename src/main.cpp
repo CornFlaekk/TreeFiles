@@ -1241,11 +1241,10 @@ int main(int argc, char* argv[]) {
     int scroll_offset = 0;
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
-    int visible_rows = std::max(1, rows - 1 - footer_height(cols));
+    int visible_rows = std::max(1, rows - 1 - footer_height());
     // The list scrolls, so short pages would only hide entries. An explicit or
     // customized size still wins.
     if (!page_size_argument && page_size == Preferences{}.page_size) page_size = 1000;
-    bool all_shortcuts = false;
 
     std::filesystem::path current_path = start_path;
     auto& expanded_dirs = get_expanded_dirs();
@@ -1359,9 +1358,8 @@ int main(int argc, char* argv[]) {
         const auto activity = async_scans.activity();
         // Quick scans finish unannounced so that the list does not jump under the pointer.
         const bool show_scan_line = (activity.busy && activity.elapsed_seconds > 0.2) || !scan_notice.empty();
-        set_footer_mode(all_shortcuts, !scan_result.diagnostics.empty());
         const int list_start_row = show_scan_line ? 2 : 1;
-        visible_rows = std::max(1, rows - 1 - footer_height(cols) - (show_scan_line ? 1 : 0));
+        visible_rows = std::max(1, rows - 1 - footer_height() - (show_scan_line ? 1 : 0));
         if (need_refresh) {
             const bool invalidate_sizes = refresh_next_scan;
             request_scan(current_path, expanded_dirs, false, invalidate_sizes, {});
@@ -1409,6 +1407,12 @@ int main(int argc, char* argv[]) {
         }
         print_directory_entries(entries, selected, scroll_offset, visible_rows,
                                 static_cast<int>(entries.size()), list_start_row, 2);
+        const FooterTarget target = entries.empty() ? FooterTarget::none
+            : entries[selected].type == "[DIR] " ? FooterTarget::directory
+            : entries[selected].type == "[FILE]" || entries[selected].type == "[LINK]" ? FooterTarget::file
+            : FooterTarget::page;
+        set_footer_context(target, !active_filter.text.empty() || !active_filter.extension.empty(),
+                           !scan_result.diagnostics.empty());
         draw_footer(rows, cols, selected, (int)entries.size(), last_scan_ms,
                     !scan_result.diagnostics.empty(), active_filter, scan_result.matching_files);
         refresh();
@@ -1455,6 +1459,7 @@ int main(int argc, char* argv[]) {
             }
             if (input == ERR) continue;
         }
+        if (input == '?') input = show_help();
         switch (input) {
             case 'q':
             case 'Q':
@@ -1526,6 +1531,9 @@ int main(int argc, char* argv[]) {
                         prev_resto(entry.full_path);
                         need_refresh = true;
                         select_last_owner = entry.full_path;
+                    } else {
+                        std::string error;
+                        if (!open_path(entry.full_path, error)) message_popup(error);
                     }
                 }
                 break;
@@ -1609,9 +1617,6 @@ int main(int argc, char* argv[]) {
             case 'h':
             case KEY_LEFT:
                 need_refresh = collapse_selected_directory(entries, selected, expanded_dirs);
-                break;
-            case '?':
-                all_shortcuts = !all_shortcuts;
                 break;
             case KEY_PPAGE:
             case KEY_NPAGE: {

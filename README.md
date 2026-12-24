@@ -236,7 +236,7 @@ are included in directory totals.
 | Down / `j` | Move down |
 | Right / `l` | Expand a directory; advance a selected next-page row |
 | Left / `h` | Fold a directory; from a child, select and fold its parent |
-| Enter | Enter the selected directory; activates a selected page row |
+| Enter | Enter the selected directory, open the selected file, or activate a page row |
 | Backspace | Return to the parent directory |
 | `O` | Type a path relative to the current root or an absolute path |
 | Page Up / Page Down | Move one screen up or down |
@@ -253,7 +253,7 @@ are included in directory totals.
 | Delete | Move the selected item to the Recycle Bin after confirmation (Linux: delete it permanently) |
 | `B` | Choose the bar's background and text colors |
 | `W` | Review filesystem errors and omitted entries from the last scan |
-| `?` | Show all shortcuts in the footer, or only the main ones |
+| `?` | Show every shortcut; press a key or click an entry to use it |
 | `Q` | Quit |
 
 Scans run in a managed background worker. While one is active, TreeFiles shows
@@ -289,9 +289,10 @@ The mouse works alongside the keyboard:
 | Click a next/previous-page row | Change page |
 | Wheel | Scroll the list or the warnings |
 | Click or drag the scrollbar | Jump to that position |
-| Click a footer label, or a single key inside its brackets | Same as pressing that key |
+| Click a footer button | Same as pressing its key |
 | Click the path, filter or sort order in the header | Change it |
 
+The footer shows what applies to the selected row; `?` lists everything else.
 Popup options, colors and hints can be clicked too. Hold `Shift` while dragging
 to select terminal text.
 

@@ -4,8 +4,11 @@
 #include <string>
 #include "file_utils.h"
 
-// Chooses between the one-line footer and the complete list of shortcuts.
-void set_footer_mode(bool all_shortcuts, bool show_warnings);
+// What the footer offers depends on the selected row and the state of the list.
+enum class FooterTarget { none, directory, file, page };
+void set_footer_context(FooterTarget target, bool filtered, bool warnings);
+// Lists every shortcut and returns the key of the chosen one, or ERR.
+int show_help();
 
 enum class MouseKind { other, press, release, move, wheel_up, wheel_down };
 struct MouseInput {
@@ -28,7 +31,7 @@ void draw_header(int cols, const std::filesystem::path& current_path, int page, 
 void draw_footer(int rows, int cols, int selected, int total_entries, double last_scan_ms,
                  bool scan_has_warnings = false, const FilterOptions& filter = {},
                  size_t matching_files = 0);
-int footer_height(int cols);
+int footer_height();
 void draw_scan_status(int row, int cols, const std::string& status);
 void print_directory_entries(const std::vector<EntryInfo>& entries, int selected, int scroll_offset, int visible_rows, int total_entries, int start_row = 1, int start_col = 2);
 bool confirm_popup(const std::string& message);

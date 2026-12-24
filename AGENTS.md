@@ -192,7 +192,8 @@ main.cpp (event loop)
   ├── message_popup()         → ui_utils.cpp     (modal notice with OK)
   ├── read_mouse() / key_at() → ui_utils.cpp     (mouse events; footer and header click targets)
   ├── bar_color_selection_popup() → ui_utils.cpp (color picker)
-  ├── draw_footer()           → ui_utils.cpp     (keyboard shortcuts)
+  ├── draw_footer()           → ui_utils.cpp     (buttons for the selected row)
+  ├── show_help()             → ui_utils.cpp     (every shortcut; returns the chosen key)
   └── draw_scan_status() → ui_utils.cpp (main-thread progress/status line)
 ```
 
