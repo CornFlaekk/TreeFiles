@@ -241,8 +241,24 @@ std::error_code list_directory(const std::filesystem::path& path,
         return std::error_code(static_cast<int>(code), std::system_category());
     return {};
 #else
-    (void)path;
-    return std::make_error_code(std::errc::function_not_supported);
+    std::error_code error;
+    std::filesystem::directory_iterator entry(path, error);
+    if (error) return error;
+    opened = true;
+    for (const std::filesystem::directory_iterator end; entry != end; entry.increment(error)) {
+        std::error_code entry_error;
+        DirectoryRecord record;
+        record.name = entry->path().filename();
+        const auto status = entry->symlink_status(entry_error);
+        if (std::filesystem::is_symlink(status)) record.kind = DirectoryRecordKind::link;
+        else if (std::filesystem::is_directory(status)) record.kind = DirectoryRecordKind::directory;
+        else if (std::filesystem::is_regular_file(status)) {
+            const auto size = entry->file_size(entry_error);
+            if (!entry_error) record.size = size;
+        }
+        records.push_back(std::move(record));
+    }
+    return error;
 #endif
 }
 
