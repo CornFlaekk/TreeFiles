@@ -4,6 +4,9 @@
 #include <string>
 #include "file_utils.h"
 
+// Chooses between the one-line footer and the complete list of shortcuts.
+void set_footer_mode(bool all_shortcuts, bool show_warnings);
+
 enum class MouseKind { other, press, release, move, wheel_up, wheel_down };
 struct MouseInput {
     MouseKind kind = MouseKind::other;

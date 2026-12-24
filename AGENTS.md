@@ -150,7 +150,7 @@ message: Delete "foo.txt"?
 
 Each frame contains:
 - `current_path`, `selected_index`, `scroll_offset`, `visible_rows`
-- `page_size` (default 30; configured with `--page-size N` in either mode)
+- `page_size` (default 30, raised to 1000 in the TUI; configured with `--page-size N` in either mode)
 - `sort_key` (`size`, `name`, `mtime`) and `sort_order` (`asc`, `desc`)
 - `filter_text`, `filter_extension`, and `matching_files` (active filters are ANDed; name and extension comparisons fold ASCII case only)
 - `language` (default en; selected with `--lang en|es`)

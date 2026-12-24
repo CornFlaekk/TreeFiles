@@ -198,8 +198,16 @@ struct FooterSection {
 static const FooterSection sections[] = {
     {Text::Navigation, {Text::MoveBinding, Text::PageBinding, Text::EnterDirectoryBinding, Text::ParentDirectoryBinding}},
     {Text::Actions, {Text::ExpandBinding, Text::OpenBinding, Text::DeleteBinding, Text::ChangeRootBinding}},
-    {Text::System, {Text::ColorBinding, Text::SortBinding, Text::FilterBinding, Text::CancelScanBinding, Text::WarningsBinding, Text::RefreshBinding, Text::QuitBinding}},
+    {Text::System, {Text::ColorBinding, Text::SortBinding, Text::FilterBinding, Text::CancelScanBinding, Text::WarningsBinding, Text::RefreshBinding, Text::QuitBinding, Text::LessBinding}},
 };
+
+static bool footer_all_shortcuts = false;
+static bool footer_warnings = false;
+
+void set_footer_mode(bool all_shortcuts, bool show_warnings) {
+    footer_all_shortcuts = all_shortcuts;
+    footer_warnings = show_warnings;
+}
 
 struct FooterItem {
     int line;
@@ -212,6 +220,31 @@ struct FooterItem {
 static std::vector<FooterItem> layout_footer(int cols, int& lines) {
     std::vector<FooterItem> items;
     lines = 0;
+    if (!footer_all_shortcuts) {
+        int column = 2;
+        const auto add = [&](const std::string& label) {
+            const int width = display_width(label);
+            if (column + width > cols - 2 && column > 2) {
+                ++lines;
+                column = 2;
+            }
+            items.push_back({lines, column, label, false});
+            column += width + 1;
+        };
+        const std::string sort = text(Text::SortBinding);
+        const std::string filter = text(Text::FilterBinding);
+        add(text(Text::EnterDirectoryBinding));
+        add(text(Text::ParentDirectoryBinding));
+        add(text(Text::OpenBinding));
+        add(text(Text::DeleteBinding));
+        add(sort.substr(0, sort.find(" [")));
+        add(filter.substr(0, filter.find(" [")));
+        if (footer_warnings) add(text(Text::WarningsBinding));
+        add(text(Text::QuitBinding));
+        add(text(Text::MoreBinding));
+        ++lines;
+        return items;
+    }
     for (const auto& section : sections) {
         const std::string heading = std::string(text(section.name)) + ": ";
         items.push_back({lines, 2, heading, true});
@@ -280,6 +313,10 @@ void draw_scan_status(int row, int cols, const std::string& status) {
     clrtoeol();
     const std::string clipped = utf8_prefix(status, static_cast<size_t>(cols - 2));
     if (!clipped.empty()) mvaddnstr(row, 1, clipped.c_str(), static_cast<int>(clipped.size()));
+    const std::string cancel = text(Text::CancelScanBinding);
+    const size_t position = clipped.find(cancel);
+    if (position != std::string::npos)
+        add_binding_hotspots(row, 1 + display_width(clipped.substr(0, position)), cancel);
 }
 
 void draw_footer(int rows, int cols, int selected, int total_entries, double last_scan_ms,

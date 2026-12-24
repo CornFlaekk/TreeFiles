@@ -500,6 +500,7 @@ int main(int argc, char* argv[]) {
     Preferences preferences = load_preferences(config_path, config_error);
     set_language(preferences.language);
     int page_size = preferences.page_size;
+    bool page_size_argument = false;
     SortOptions sort_options;
     FilterOptions active_filter;
     std::filesystem::path start_path = ".";
@@ -545,6 +546,7 @@ int main(int argc, char* argv[]) {
                 return 2;
             }
             page_size = parsed;
+            page_size_argument = true;
             preferences.page_size = parsed;
         } else if (arg == "--export" || arg.rfind("--export=", 0) == 0) {
             if (export_requested) {
@@ -1240,6 +1242,10 @@ int main(int argc, char* argv[]) {
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
     int visible_rows = std::max(1, rows - 1 - footer_height(cols));
+    // The list scrolls, so short pages would only hide entries. An explicit or
+    // customized size still wins.
+    if (!page_size_argument && page_size == Preferences{}.page_size) page_size = 1000;
+    bool all_shortcuts = false;
 
     std::filesystem::path current_path = start_path;
     auto& expanded_dirs = get_expanded_dirs();
@@ -1353,6 +1359,7 @@ int main(int argc, char* argv[]) {
         const auto activity = async_scans.activity();
         // Quick scans finish unannounced so that the list does not jump under the pointer.
         const bool show_scan_line = (activity.busy && activity.elapsed_seconds > 0.2) || !scan_notice.empty();
+        set_footer_mode(all_shortcuts, !scan_result.diagnostics.empty());
         const int list_start_row = show_scan_line ? 2 : 1;
         visible_rows = std::max(1, rows - 1 - footer_height(cols) - (show_scan_line ? 1 : 0));
         if (need_refresh) {
@@ -1385,6 +1392,7 @@ int main(int argc, char* argv[]) {
                 const bool replacing = activity.latest_root != activity.active_root;
                 status << text(replacing ? Text::ScanReplacing
                                          : activity.cancelling ? Text::ScanCancelling : Text::ScanRunning)
+                       << " | " << text(Text::CancelScanBinding)
                        << " | " << activity.progress.directories_processed << " " << text(Text::ScanDirectories)
                        << ", " << activity.progress.entries_processed << " " << text(Text::ScanEntries)
                        << ", " << activity.progress.bytes_processed << " " << text(Text::ScanBytes)
@@ -1602,9 +1610,22 @@ int main(int argc, char* argv[]) {
             case KEY_LEFT:
                 need_refresh = collapse_selected_directory(entries, selected, expanded_dirs);
                 break;
+            case '?':
+                all_shortcuts = !all_shortcuts;
+                break;
+            case KEY_PPAGE:
+            case KEY_NPAGE: {
+                const int step = input == KEY_PPAGE ? -visible_rows : visible_rows;
+                const int count = static_cast<int>(entries.size());
+                scroll_offset = std::clamp(scroll_offset + step, 0, std::max(0, count - visible_rows));
+                selected = std::clamp(selected + step, 0, std::max(0, count - 1));
+                break;
+            }
+            case KEY_HOME:
             case 'g':
                 selected = 0;
                 break;
+            case KEY_END:
             case 'G':
                 if (!entries.empty()) selected = static_cast<int>(entries.size()) - 1;
                 break;

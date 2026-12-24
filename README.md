@@ -107,7 +107,7 @@ treefiles --export csv --output FILE [options] directory
 | Option | Behavior |
 |--------|----------|
 | `directory` | Directory to inspect; defaults to the current directory |
-| `--page-size N` / `--page-size=N` | Files and directories per page, default 30 before saved settings |
+| `--page-size N` / `--page-size=N` | Files and directories per page; default 1000 on screen and 30 in headless mode |
 | `--lang en` / `--lang es` | Interface language; English is the default |
 | `--sort KEY` | Sort by `size`, `name`, or `mtime`; default `size` |
 | `--order DIR` | Sort `asc` or `desc`; default `desc` |
@@ -135,14 +135,15 @@ Headless mode logs opening actions without launching external applications.
 Confirmed deletion in headless mode is permanent and does not use the Recycle Bin.
 
 Use `--page-size N` (or `--page-size=N`) to configure the number of files and
-directories per page. The default is 30 unless a saved page size is present;
+directories per page. The default is 1000 on screen, where the list
+scrolls, and 30 in headless mode, unless a different saved page size is present;
 `N` must be a positive integer up to
 2147483647. The limit applies independently to every directory, including
 expanded subdirectories. Previous/next navigation rows do not count toward it.
 This option works in both interactive and headless mode. Use `--help` for usage.
 
 Settings are loaded from the same `config.ini` as bar colors. Defaults are
-English and 30 entries per page. A valid config value overrides the default;
+English and 30 entries per page (1000 on screen). A valid config value overrides the default;
 `--lang` and `--page-size` override config for the current session. They are
 saved only when you pass `--save-settings`, for example:
 
@@ -238,7 +239,8 @@ are included in directory totals.
 | Enter | Enter the selected directory; activates a selected page row |
 | Backspace | Return to the parent directory |
 | `O` | Type a path relative to the current root or an absolute path |
-| `g` / `G` | Select the first / last row of the current tree |
+| Page Up / Page Down | Move one screen up or down |
+| `g` or Home / `G` or End | Select the first / last row of the current tree |
 | `E` | Toggle directory expansion or activate a pagination row |
 | `N` / `P` | Next / previous page of the selected directory |
 | `R` | Re-scan the current root and update cached sizes |
@@ -251,6 +253,7 @@ are included in directory totals.
 | Delete | Move the selected item to the Recycle Bin after confirmation (Linux: delete it permanently) |
 | `B` | Choose the bar's background and text colors |
 | `W` | Review filesystem errors and omitted entries from the last scan |
+| `?` | Show all shortcuts in the footer, or only the main ones |
 | `Q` | Quit |
 
 Scans run in a managed background worker. While one is active, TreeFiles shows

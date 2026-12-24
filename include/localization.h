@@ -17,6 +17,7 @@ enum class Text {
     ScanCancelledStatus, ScanFailedStatus, CancelScanBinding,
     SortKeyError, SortOrderError, InvalidSortEvent,
     SortBinding, SortLabel, SortSize, SortName, SortMtime,
+    MoreBinding, LessBinding,
     FilterBinding, FilterLabel, FilterNamePrompt, FilterExtensionPrompt, FilterHint,
     FilterTextError, FilterExtensionError, InvalidFilterEvent,
     ExportFormatError, ExportModeError, ExportDirectoryError, ExportOutputRequired,

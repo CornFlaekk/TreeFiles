@@ -12,7 +12,7 @@ const std::array<const char*, text_count> english = {
     "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White",
     "Delete", "Error", "Colors are not supported by this terminal.",
     "Usage: treefiles [--headless] [--page-size N] [--lang en|es] [--save-settings] [--sort size|name|mtime] [--order asc|desc] [--filter TEXT] [--ext EXT] [directory]\n"
-    "  --page-size N  Entries per directory page (default: 30).\n"
+    "  --page-size N  Entries per directory page (default: 1000 on screen, 30 headless).\n"
     "                 Positive integer, maximum 2147483647.\n"
     "  --lang en|es   Interface language (default: en).\n"
     "  --sort KEY     Sort by size, name, or mtime (default: size).\n"
@@ -45,7 +45,7 @@ const std::array<const char*, text_count> english = {
     "--sort requires size, name, or mtime.",
     "--order requires asc or desc.", "Invalid SORT event.",
     "[S] sort [T] order", "Sort", "size", "name", "mtime",
-    "[/] filter [F] clear filter", "Filter", "Filename contains:", "Extension:", "Tab changes field; Enter applies; Esc cancels",
+    "[?] more", "[?] fewer",    "[/] filter [F] clear filter", "Filter", "Filename contains:", "Extension:", "Tab changes field; Enter applies; Esc cancels",
     "--filter requires a value.", "--ext requires a value.", "Invalid filter event.",
     "--export requires json or csv.", "--export cannot be combined with --headless or --save-settings.",
     "--export requires exactly one directory argument.", "CSV export requires --output PATH.",
@@ -59,7 +59,7 @@ const std::array<const char*, text_count> spanish_text = {
     "Negro", "Rojo", "Verde", "Amarillo", "Azul", "Magenta", "Cian", "Blanco",
     "Borrar", "Error", "Colores no soportados en esta terminal.",
     "Uso: treefiles [--headless] [--page-size N] [--lang en|es] [--save-settings] [--sort size|name|mtime] [--order asc|desc] [--filter TEXT] [--ext EXT] [directorio]\n"
-    "  --page-size N  Elementos por p\u00e1gina y directorio (predeterminado: 30).\n"
+    "  --page-size N  Elementos por p\u00e1gina y directorio (predeterminado: 1000 en pantalla, 30 headless).\n"
     "                 Entero positivo, m\u00e1ximo 2147483647.\n"
     "  --lang en|es   Idioma de la interfaz (predeterminado: en).\n"
     "  --sort KEY     Ordena por tama\u00f1o, nombre o mtime (predeterminado: size).\n"
@@ -92,7 +92,7 @@ const std::array<const char*, text_count> spanish_text = {
     "--sort requiere size, name o mtime.",
     "--order requiere asc o desc.", "Evento SORT no v\u00e1lido.",
     "[S] ordenar [T] sentido", "Orden", "tama\u00f1o", "nombre", "fecha",
-    "[/] filtrar [F] quitar filtro", "Filtro", "El nombre contiene:", "Extensi\u00f3n:", "Tab cambia el campo; Enter aplica; Esc cancela",
+    "[?] m\u00e1s", "[?] menos",    "[/] filtrar [F] quitar filtro", "Filtro", "El nombre contiene:", "Extensi\u00f3n:", "Tab cambia el campo; Enter aplica; Esc cancela",
     "--filter requiere un valor.", "--ext requiere un valor.", "Evento de filtro no v\u00e1lido.",
     "--export requiere json o csv.", "--export no se puede combinar con --headless o --save-settings.",
     "--export requiere exactamente un directorio.", "La exportaci\u00f3n CSV requiere --output RUTA.",
