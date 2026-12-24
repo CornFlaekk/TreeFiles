@@ -1560,7 +1560,7 @@ int main(int argc, char* argv[]) {
             case 'o':
             case 'O': {
                 std::string value;
-                if (prompt_for_path(value)) {
+                if (prompt_for_path(value, current_path)) {
                     std::string error;
                     std::filesystem::path target;
                     if (!resolve_directory_root(std::filesystem::u8path(value), current_path,

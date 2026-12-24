@@ -30,6 +30,11 @@ struct DirectoryRecord {
     std::uintmax_t size = 0;
 };
 
+// Drive roots on Windows, such as C:\; empty elsewhere.
+std::vector<std::filesystem::path> drive_roots();
+// Position of `needle` in `value`, or npos. Ignores case, and accents on Windows.
+size_t find_name_text(const std::string& value, const std::string& needle);
+
 // True when list_directory() can return types and sizes without opening each entry.
 bool has_fast_directory_listing();
 // Lists one directory. On error, `records` keeps what was read and `opened` tells

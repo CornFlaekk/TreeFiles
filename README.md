@@ -238,7 +238,7 @@ are included in directory totals.
 | Left / `h` | Fold a directory; from a child, select and fold its parent |
 | Enter | Enter the selected directory, open the selected file, or activate a page row |
 | Backspace | Return to the parent directory |
-| `O` | Type a path relative to the current root or an absolute path |
+| `O` | Go to another path, relative to the current root or absolute; suggests folders while you type |
 | Page Up / Page Down | Move one screen up or down |
 | `g` or Home / `G` or End | Select the first / last row of the current tree |
 | `E` | Toggle directory expansion or activate a pagination row |
@@ -276,6 +276,12 @@ use left/right or `h/l` to select, Enter to confirm, or `y/n` to answer directly
 "No" is selected at first and Escape cancels. On Windows, an item that the Recycle Bin
 cannot take, for example on a network drive, is only deleted permanently after a
 second confirmation. Recycled items free disk space once the Recycle Bin is emptied.
+
+While you type a path, suggestions come from the folder being typed. Until the
+first separator they also include drives and the folders in your home directory.
+Tab completes the first or highlighted one and lists what is inside, Up and Down
+highlight, and Enter or a click goes there. If the typed text is not a folder,
+Enter goes to the first suggestion.
 
 ### Mouse
 

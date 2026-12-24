@@ -36,7 +36,7 @@ else()
     target_link_libraries(treefiles_curses INTERFACE ${CURSES_LIBRARIES})
 endif()
 
-add_library(treefiles_core STATIC src/file_utils.cpp src/scan_controller.cpp src/export_utils.cpp src/localization.cpp src/settings.cpp src/platform_utils.cpp)
+add_library(treefiles_core STATIC src/file_utils.cpp src/scan_controller.cpp src/export_utils.cpp src/localization.cpp src/settings.cpp src/path_suggestions.cpp src/platform_utils.cpp)
 target_include_directories(treefiles_core PUBLIC include)
 target_link_libraries(treefiles_core PUBLIC Threads::Threads)
 

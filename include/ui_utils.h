@@ -37,7 +37,8 @@ void print_directory_entries(const std::vector<EntryInfo>& entries, int selected
 bool confirm_popup(const std::string& message);
 void message_popup(const std::string& message);
 void show_scan_diagnostics(const ScanResult& result);
-bool prompt_for_path(std::string& utf8_path);
+// Suggests folders below `current_path` while typing.
+bool prompt_for_path(std::string& utf8_path, const std::filesystem::path& current_path);
 bool prompt_for_filter(FilterOptions& filter);
 std::pair<int, int> bar_color_selection_popup(int foreground, int background);
 std::string format_scan_time(double ms);

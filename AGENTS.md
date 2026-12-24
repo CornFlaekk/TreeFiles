@@ -28,6 +28,7 @@ TreeFiles/
 │   └── version.h              # Application version
 ├── src/
 │   ├── main.cpp               # Entry point: main loop, keyboard and mouse handling
+│   ├── path_suggestions.cpp   # Folder suggestions for the path prompt
 │   ├── file_utils.cpp         # Directory traversal, size calc, tree building
 │   ├── scan_controller.cpp    # Worker lifecycle, cancellation, generations
 │   ├── export_utils.cpp        # Export serialization and output replacement

@@ -1,5 +1,6 @@
 #include "platform_utils.h"
 #include "localization.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -402,4 +403,34 @@ std::string system_message(const std::error_code& error) {
     }
 #endif
     return error.message();
+}
+
+std::vector<std::filesystem::path> drive_roots() {
+    std::vector<std::filesystem::path> roots;
+#ifdef _WIN32
+    const DWORD drives = GetLogicalDrives();
+    for (int index = 0; index < 26; ++index)
+        if (drives & (1u << index)) roots.emplace_back(std::wstring{static_cast<wchar_t>(L'A' + index), L':', L'\\'});
+#endif
+    return roots;
+}
+
+size_t find_name_text(const std::string& value, const std::string& needle) {
+    if (needle.empty()) return 0;
+#ifdef _WIN32
+    const std::wstring wide_value = std::filesystem::u8path(value).wstring();
+    const std::wstring wide_needle = std::filesystem::u8path(needle).wstring();
+    const int position = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT,
+        FIND_FROMSTART | LINGUISTIC_IGNORECASE | LINGUISTIC_IGNOREDIACRITIC,
+        wide_value.data(), static_cast<int>(wide_value.size()),
+        wide_needle.data(), static_cast<int>(wide_needle.size()), nullptr, nullptr, nullptr, 0);
+    return position < 0 ? std::string::npos : static_cast<size_t>(position);
+#else
+    const auto lower = [](char character) {
+        return character >= 'A' && character <= 'Z' ? static_cast<char>(character - 'A' + 'a') : character;
+    };
+    const auto found = std::search(value.begin(), value.end(), needle.begin(), needle.end(),
+        [&](char left, char right) { return lower(left) == lower(right); });
+    return found == value.end() ? std::string::npos : static_cast<size_t>(found - value.begin());
+#endif
 }

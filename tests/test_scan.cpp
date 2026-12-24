@@ -1,4 +1,6 @@
 #include "file_utils.h"
+#include "path_suggestions.h"
+#include "platform_utils.h"
 #include "test_directory.h"
 #include <algorithm>
 #include <atomic>
@@ -30,6 +32,38 @@ static const EntryInfo* find_entry(const ScanResult& result, const std::string& 
     const auto found = std::find_if(result.entries.begin(), result.entries.end(),
         [&](const EntryInfo& entry) { return entry.name == name; });
     return found == result.entries.end() ? nullptr : &*found;
+}
+
+static void test_path_suggestions() {
+    using Names = std::vector<std::string>;
+    const fs::path root = test_directory.path / "suggest" / "root";
+    const fs::path home = test_directory.path / "suggest" / "home";
+    fs::create_directories(root / "Projects" / "alpha");
+    fs::create_directories(root / "Projects" / "beta");
+    fs::create_directories(root / "my projects");
+    fs::create_directories(home / "Private");
+    write_file(root / "project.txt", "not a folder");
+
+    PathSuggestions suggestions(root, home);
+    CHECK((suggestions.suggest("PROJ") == Names{"Projects", "my projects"}));
+    CHECK((suggestions.suggest("Projects/") == Names{"Projects/alpha", "Projects/beta"}));
+    CHECK((suggestions.suggest("Projects/b") == Names{"Projects/beta"}));
+    CHECK((suggestions.suggest("priv") == Names{(home / "Private").u8string()}));
+    CHECK(suggestions.suggest("Projects/zzz").empty());
+    CHECK(suggestions.suggest("missing/a").empty());
+    const std::string absolute = (root / "Projects").u8string() + "/";
+    CHECK((suggestions.suggest(absolute + "al") == Names{absolute + "alpha"}));
+    CHECK(suggestions.names_directory("Projects") && !suggestions.names_directory("Proj"));
+    CHECK(!suggestions.names_directory("project.txt"));
+#ifdef _WIN32
+    fs::create_directories(root / fs::u8path("M\u00fasica"));
+    PathSuggestions fresh(root, {});
+    CHECK((fresh.suggest("musi") == Names{"M\u00fasica"}));
+    const auto drives = drive_roots();
+    CHECK(!drives.empty());
+    CHECK((fresh.suggest(drives.front().u8string().substr(0, 2)) == Names{drives.front().u8string()}));
+    CHECK(fresh.suggest("\\\\server\\").empty());
+#endif
 }
 
 static void test_child_error_keeps_accessible_results() {
@@ -408,6 +442,7 @@ static void test_filename_and_extension_filters() {
 
 int main() {
     fs::create_directories(test_directory.path);
+    test_path_suggestions();
     test_child_error_keeps_accessible_results();
     test_unreadable_subdirectory_keeps_sibling_sizes();
     test_large_tree_matches_portable_measurement();

@@ -2,6 +2,7 @@
 #include <cstring>
 #include <vector>
 #include "ui_utils.h"
+#include "path_suggestions.h"
 #include "platform_utils.h"
 #include "localization.h"
 #include <array>
@@ -793,68 +794,121 @@ static std::wstring utf8_to_wide(const std::string& value) {
     return decoded;
 }
 
-bool prompt_for_path(std::string& utf8_path) {
+bool prompt_for_path(std::string& utf8_path, const std::filesystem::path& current_path) {
     int rows = 0, cols = 0;
     getmaxyx(stdscr, rows, cols);
     if (rows < 9 || cols < 30) return false;
     const int width = std::min(cols - 2, 82);
-    const int height = 7;
+    const int visible = std::clamp(rows - 8, 1, 8);
+    const int height = visible + 8;
+    const int first_row = 5;
+    const int hint_row = height - 2;
+    const int field_width = width - 4;
     WINDOW* win = newwin(height, width, (rows - height) / 2, (cols - width) / 2);
     if (!win) return false;
     keypad(win, TRUE);
+    PathSuggestions suggestions(current_path, home_directory());
+    std::vector<std::string> options = suggestions.suggest({});
     std::wstring value;
+    int selected = -1; // no suggestion chosen: Enter uses the typed text
+    int first = 0;
     bool accepted = false;
+    const std::string hint = text(Text::PathPromptHint);
+
+    const auto complete = [&] {
+        if (options.empty()) return;
+        std::string completed = options[std::max(0, selected)];
+        const char last = completed.back();
+        const bool slash = wide_to_utf8(value).find('/') != std::string::npos;
+        if (last != '/' && last != '\\')
+            completed += slash ? '/' : static_cast<char>(std::filesystem::path::preferred_separator);
+        value = utf8_to_wide(completed);
+    };
     while (true) {
         werase(win);
         box(win, 0, 0);
-        mvwaddnstr(win, 1, 2, text(Text::PathPrompt), width - 4);
-        mvwaddnstr(win, 5, 2, text(Text::PathPromptHint), width - 4);
-        const int field_width = width - 4;
-        const size_t start = value.size() > static_cast<size_t>(field_width)
-            ? value.size() - static_cast<size_t>(field_width) : 0;
+        mvwaddnstr(win, 1, 2, text(Text::PathPrompt), field_width);
+        mvwaddstr(win, hint_row, 2, utf8_prefix(hint, static_cast<size_t>(field_width)).c_str());
+        const int count = static_cast<int>(options.size());
+        if (selected >= 0) first = std::clamp(first, selected - visible + 1, selected);
+        for (int line = 0; line < visible && first + line < count; ++line) {
+            std::wstring option = utf8_to_wide(options[first + line]);
+            // The end of a long path is what tells the options apart.
+            if (option.size() > static_cast<size_t>(field_width - 2))
+                option = L"\u2026" + option.substr(option.size() - static_cast<size_t>(field_width - 3));
+            if (first + line == selected) wattron(win, A_REVERSE);
+            mvwaddnwstr(win, first_row + line, 3, option.c_str(), field_width - 2);
+            if (first + line == selected) wattroff(win, A_REVERSE);
+        }
+        if (first + visible < count)
+            mvwaddstr(win, first_row + visible, 3, ("+" + std::to_string(count - first - visible)).c_str());
+        const size_t start = value.size() >= static_cast<size_t>(field_width)
+            ? value.size() - static_cast<size_t>(field_width - 1) : 0;
         if (start < value.size())
             mvwaddnwstr(win, 3, 2, value.data() + start, field_width);
-        wmove(win, 3, 2 + static_cast<int>(std::min(value.size() - start,
-                                                    static_cast<size_t>(field_width - 1))));
+        wmove(win, 3, 2 + static_cast<int>(value.size() - start));
         wrefresh(win);
 
         wint_t input = 0;
         const int kind = wget_wch(win, &input);
         if (kind == ERR) continue;
-        if (kind == KEY_CODE_YES && input == KEY_MOUSE) {
-            int x = 0, y = 0;
-            bool inside = false;
-            if (!popup_click(win, x, y, inside)) continue;
-            const int segment = y == 5 ? hint_segment(text(Text::PathPromptHint), x - 2) : -1;
-            if (!inside || segment == 1) break;
-            if (segment != 0) continue;
-            input = L'\n';
+        const std::wstring previous = value;
+        bool special = kind == KEY_CODE_YES;
+        if (special && input == KEY_MOUSE) {
+            const auto mouse = read_mouse();
+            if (mouse.kind == MouseKind::wheel_up) input = KEY_UP;
+            else if (mouse.kind == MouseKind::wheel_down) input = KEY_DOWN;
+            else if (mouse.kind != MouseKind::press) continue;
+            else {
+                if (!wenclose(win, mouse.y, mouse.x)) break;
+                const int x = mouse.x - getbegx(win), y = mouse.y - getbegy(win);
+                const int index = first + y - first_row;
+                const int segment = y == hint_row ? hint_segment(hint, x - 2) : -1;
+                if (segment == 3) break;
+                special = false;
+                if (y >= first_row && y < first_row + visible && index < count) {
+                    selected = index;
+                    input = L'\n';
+                } else if (segment == 0) input = L'\t';
+                else if (segment == 2) input = L'\n';
+                else continue;
+            }
         }
-        if ((kind == KEY_CODE_YES && input == KEY_BACKSPACE) || input == 8 || input == 127) {
+        if ((special && input == KEY_BACKSPACE) || (!special && (input == 8 || input == 127))) {
             if (!value.empty()) {
                 const wchar_t last = value.back();
                 value.pop_back();
                 if (last >= 0xdc00 && last <= 0xdfff && !value.empty() &&
                     value.back() >= 0xd800 && value.back() <= 0xdbff) value.pop_back();
             }
-        } else if ((kind == KEY_CODE_YES && input == KEY_ENTER) || input == L'\n' || input == L'\r') {
-            accepted = !value.empty();
+        } else if (special && input == KEY_UP) {
+            selected = std::max(-1, selected - 1);
+        } else if (special && input == KEY_DOWN) {
+            selected = std::min(count - 1, selected + 1);
+        } else if (!special && input == L'\t') {
+            complete();
+        } else if ((special && input == KEY_ENTER) || (!special && (input == L'\n' || input == L'\r'))) {
+            utf8_path = wide_to_utf8(value);
+            // An unfinished name goes to the best suggestion instead of failing.
+            if (selected >= 0) utf8_path = options[selected];
+            else if (!value.empty() && !options.empty() && !suggestions.names_directory(utf8_path))
+                utf8_path = options.front();
+            accepted = !utf8_path.empty();
             break;
-        } else if (kind == OK && input == 27) {
+        } else if (!special && input == 27) {
             break;
-        } else if (kind == OK && input >= 32 && value.size() < 512 &&
+        } else if (!special && input >= 32 && value.size() < 512 &&
                    (std::iswprint(static_cast<wint_t>(input)) ||
                     (input >= 0xd800 && input <= 0xdfff))) {
             value.push_back(static_cast<wchar_t>(input));
         }
+        if (value != previous) {
+            options = suggestions.suggest(wide_to_utf8(value));
+            selected = -1;
+            first = 0;
+        }
     }
-
-    if (accepted) {
-        utf8_path = wide_to_utf8(value);
-    }
-    delwin(win);
-    touchwin(stdscr);
-    refresh();
+    close_popup(win);
     return accepted;
 }
 
