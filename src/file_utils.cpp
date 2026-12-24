@@ -600,6 +600,9 @@ static void append_directory(const fs::path& path,
             const fs::path child = path / record.name;
             ++result.progress.entries_processed;
             if (record.error) record_issue(result, child, "entry_status", record.error);
+            if (options.sort.key == SortKey::mtime && !record.modified && !record.error &&
+                (record.kind == DirectoryRecordKind::file || record.kind == DirectoryRecordKind::directory))
+                record_issue(result, child, "last_write_time", std::make_error_code(std::errc::io_error));
             const std::string name = record.name.u8string();
             if (record.kind == DirectoryRecordKind::link) {
                 all_entries.push_back({"[LINK]", name, child, 0, depth, false,

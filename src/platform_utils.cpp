@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -443,6 +444,101 @@ std::vector<std::filesystem::path> drive_roots() {
         if (drives & (1u << index)) roots.emplace_back(std::wstring{static_cast<wchar_t>(L'A' + index), L':', L'\\'});
 #endif
     return roots;
+}
+
+std::vector<DriveInfo> ready_drives() {
+    std::vector<DriveInfo> drives;
+    auto roots = drive_roots();
+    if (roots.empty()) roots.emplace_back("/");
+#ifdef _WIN32
+    // Empty card readers must not open a system dialog.
+    DWORD previous_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS, &previous_mode);
+#endif
+    for (const auto& root : roots) {
+        std::error_code error;
+        const auto space = std::filesystem::space(root, error);
+        if (error || space.capacity == 0) continue;
+        DriveInfo drive{root, {}, space.capacity, space.available};
+#ifdef _WIN32
+        wchar_t label[MAX_PATH + 1]{};
+        if (GetVolumeInformationW(root.c_str(), label, MAX_PATH + 1, nullptr, nullptr, nullptr, nullptr, 0))
+            drive.label = std::filesystem::path(label).u8string();
+#endif
+        drives.push_back(std::move(drive));
+    }
+#ifdef _WIN32
+    SetThreadErrorMode(previous_mode, nullptr);
+#endif
+    return drives;
+}
+
+bool reveal_path(const std::filesystem::path& path, std::string& error) {
+#ifdef _WIN32
+    // Names cannot contain quotes on Windows.
+    const std::wstring arguments = L"/select,\"" + std::filesystem::absolute(path).make_preferred().wstring() + L"\"";
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpFile = L"explorer.exe";
+    info.lpParameters = arguments.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&info)) return true;
+    error = std::string(text(Text::OpenPathError)) + " (Windows error " + std::to_string(GetLastError()) + ").";
+    return false;
+#else
+    return open_path(std::filesystem::absolute(path).parent_path(), error);
+#endif
+}
+
+bool copy_to_clipboard(const std::string& value) {
+#ifdef _WIN32
+    const std::wstring wide = std::filesystem::u8path(value).wstring();
+    const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) return false;
+    if (void* target = GlobalLock(memory)) {
+        std::memcpy(target, wide.c_str(), bytes);
+        GlobalUnlock(memory);
+        if (OpenClipboard(nullptr)) {
+            // The clipboard owns the memory once it accepts it.
+            const bool copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory);
+            CloseClipboard();
+            if (copied) return true;
+        }
+    }
+    GlobalFree(memory);
+    return false;
+#else
+    // OSC 52 asks the terminal itself, which also works over SSH.
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string encoded;
+    for (size_t index = 0; index < value.size(); index += 3) {
+        unsigned int group = 0;
+        for (size_t offset = 0; offset < 3; ++offset)
+            group = group << 8 | (index + offset < value.size() ? static_cast<unsigned char>(value[index + offset]) : 0u);
+        for (size_t offset = 0; offset < 4; ++offset)
+            encoded += offset <= value.size() - index ? digits[group >> (18 - 6 * offset) & 63] : '=';
+    }
+    return std::fprintf(stdout, "\033]52;c;%s\a", encoded.c_str()) > 0 && std::fflush(stdout) == 0;
+#endif
+}
+
+std::string format_modified(std::filesystem::file_time_type modified) {
+    using std::chrono::seconds;
+    static const auto epoch_difference = std::chrono::round<seconds>(
+        std::filesystem::file_time_type::clock::now().time_since_epoch() -
+        std::chrono::system_clock::now().time_since_epoch());
+    const std::time_t time = static_cast<std::time_t>(
+        (std::chrono::floor<seconds>(modified.time_since_epoch()) - epoch_difference).count());
+    std::tm local{};
+#ifdef _WIN32
+    if (localtime_s(&local, &time) != 0) return {};
+#else
+    if (!localtime_r(&time, &local)) return {};
+#endif
+    char buffer[32];
+    return std::string(buffer, std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &local));
 }
 
 size_t find_name_text(const std::string& value, const std::string& needle) {

@@ -1,21 +1,49 @@
 #pragma once
 #include <curses.h>
+#include <map>
+#include <optional>
 #include <vector>
 #include <string>
 #include "file_utils.h"
 
 // What the footer offers depends on the selected row and the state of the list.
 enum class FooterTarget { none, directory, file, page };
-void set_footer_context(FooterTarget target, bool filtered, bool warnings);
+struct ViewContext {
+    FooterTarget target = FooterTarget::none;
+    bool filtered = false;
+    bool warnings = false;
+    bool flat = false; // one list with files from the whole tree
+    std::uintmax_t total_bytes = 0;
+    std::map<std::filesystem::path, std::uintmax_t> marked; // sizes by path
+};
+// Used by the header, the list and the footer.
+void set_view_context(const ViewContext& context);
+
+// Marked items without those inside a marked folder, which go away with it.
+std::map<std::filesystem::path, std::uintmax_t> outermost_marked();
+// "Delete", with the number and size of the marked items when there are any.
+std::string delete_label();
+
+// Actions without a key of their own, offered by menus.
+enum MenuKey { key_reveal = 0x20000, key_copy_path, key_go_to_folder };
+struct MenuItem {
+    std::string label;
+    int key;
+};
+// Opens a menu next to a position and returns the chosen key, or ERR.
+int context_menu(int x, int y, const std::vector<MenuItem>& items);
+// Offers the usual folders and the drives; empty when dismissed.
+std::optional<std::filesystem::path> choose_location();
 // Lists every shortcut and returns the key of the chosen one, or ERR.
 int show_help();
 
-enum class MouseKind { other, press, release, move, wheel_up, wheel_down };
+enum class MouseKind { other, press, release, move, wheel_up, wheel_down, menu };
 struct MouseInput {
     MouseKind kind = MouseKind::other;
     int x = -1;
     int y = -1;
     bool double_click = false;
+    bool control = false;
 };
 void enable_mouse();
 // Reads the event announced by KEY_MOUSE.

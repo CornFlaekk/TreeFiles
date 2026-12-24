@@ -27,6 +27,9 @@ enum class Text {
     MoveAction, ScreenAction, EndsAction, UnfoldAction, FoldAction, ChangeRootAction, NextPageAction,
     PreviousPageAction, OpenWithSystemAction, ReverseAction, RefreshAction, ColorAction,
     ColorSample, ColorHint,
+    LargestAction, TreeAction, MarkAction, UnmarkAction, MenuAction, DrivesAction,
+    RevealAction, CopyPathAction, GoToFolderAction, ItemsLabel, MoreItems, FilesColumn, FilesLabel,
+    NothingToShow, ClipboardError, StartTitle, CurrentFolder, UserFolder, FreeOf, StartHint,
     Count
 };
 

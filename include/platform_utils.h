@@ -22,6 +22,11 @@ std::filesystem::path home_directory();
 std::filesystem::path configuration_file();
 bool replace_file(const std::filesystem::path& source, const std::filesystem::path& target, std::string& error);
 bool open_path(const std::filesystem::path& path, std::string& error);
+// Shows an item selected in the file manager; elsewhere opens its folder.
+bool reveal_path(const std::filesystem::path& path, std::string& error);
+bool copy_to_clipboard(const std::string& value);
+// Local date and time, such as 2026-01-31 18:05.
+std::string format_modified(std::filesystem::file_time_type modified);
 bool is_directory_link(const std::filesystem::path& path);
 
 enum class DirectoryRecordKind { file, directory, link, other };
@@ -35,6 +40,14 @@ struct DirectoryRecord {
 
 // Drive roots on Windows, such as C:\; empty elsewhere.
 std::vector<std::filesystem::path> drive_roots();
+struct DriveInfo {
+    std::filesystem::path root;
+    std::string label;
+    std::uintmax_t total = 0;
+    std::uintmax_t available = 0;
+};
+// Drives that can be read now, with their space.
+std::vector<DriveInfo> ready_drives();
 // Position of `needle` in `value`, or npos. Ignores case, and accents on Windows.
 size_t find_name_text(const std::string& value, const std::string& needle);
 
