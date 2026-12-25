@@ -144,6 +144,59 @@ static void test_large_tree_matches_portable_measurement() {
     CHECK(scan_tree_entries(root, {}, 30, cancelled_options).status == ScanStatus::cancelled);
 }
 
+static void test_measured_folders_are_reused_until_forgotten() {
+    const fs::path root = test_directory.path / "reuse";
+    fs::create_directories(root / "a" / "deep");
+    fs::create_directories(root / "b");
+    write_file(root / "a" / "deep" / "one.bin", "1234");
+    write_file(root / "b" / "two.bin", "12");
+    clear_dir_size_cache();
+    CHECK(find_entry(scan_tree_entries(root, {}, 30), "a")->size == 4);
+    write_file(root / "a" / "deep" / "one.bin", "12345678");
+    write_file(root / "b" / "two.bin", "1234");
+    CHECK(find_entry(scan_tree_entries(root / "a", {}, 30), "deep")->size == 4);
+    forget_directory_sizes(root / "a" / "deep");
+    const auto refreshed = scan_tree_entries(root, {}, 30);
+    const auto* a = find_entry(refreshed, "a");
+    CHECK(a && a->size == 8 && a->files == 1);
+    CHECK(find_entry(refreshed, "b")->size == 2);
+    CHECK(refreshed.total_bytes == 10);
+    clear_dir_size_cache();
+    CHECK(find_entry(scan_tree_entries(root, {}, 30), "b")->size == 4);
+}
+
+static void test_flat_view_covers_the_whole_tree() {
+    const fs::path root = test_directory.path / "flat";
+    fs::create_directories(root / "docs" / "report-old");
+    write_file(root / "small.txt", "1");
+    write_file(root / "docs" / "Report.txt", "1234");
+    write_file(root / "docs" / "report-old" / "huge.bin", "1234567890");
+    clear_dir_size_cache();
+    ScanOptions options;
+    options.view = ScanView::files;
+    auto result = scan_tree_entries(root, {}, 2, options);
+    CHECK(result.status == ScanStatus::complete);
+    CHECK(result.matching_files == 3 && result.total_bytes == 15);
+    CHECK(result.entries.size() == 3 && result.entries[2].type == "[RESTO_NEXT]");
+    CHECK(result.entries[0].full_path == root / "docs" / "report-old" / "huge.bin");
+    CHECK(result.entries[1].size == 4 && result.entries[1].modified);
+
+    options.filter.text = "REPORT";
+    result = scan_tree_entries(root, {}, 30, options);
+    CHECK(result.entries.size() == 2);
+    CHECK(result.entries[0].type == "[DIR] " && result.entries[0].size == 10 && result.entries[0].files == 1);
+    CHECK(result.entries[1].full_path.filename() == "Report.txt");
+    options.filter.extension = "TXT";
+    result = scan_tree_entries(root, {}, 30, options);
+    CHECK(result.entries.size() == 1 && result.matching_files == 1);
+    options.filter = {"", "txt"};
+    options.sort = {SortKey::name, SortOrder::desc};
+    result = scan_tree_entries(root, {}, 30, options);
+    CHECK(result.entries.size() == 2 && result.entries[0].full_path.filename() == "small.txt");
+    options.filter = {"nothing like this", ""};
+    CHECK(scan_tree_entries(root, {}, 30, options).entries.empty());
+}
+
 static void test_root_error_is_reported_as_failure() {
     const fs::path root = test_directory.path / "root-error";
     fs::create_directories(root);
@@ -446,6 +499,8 @@ int main() {
     test_child_error_keeps_accessible_results();
     test_unreadable_subdirectory_keeps_sibling_sizes();
     test_large_tree_matches_portable_measurement();
+    test_measured_folders_are_reused_until_forgotten();
+    test_flat_view_covers_the_whole_tree();
     test_root_error_is_reported_as_failure();
     test_links_are_listed_without_traversal();
     test_sorting_and_missing_modification_times();

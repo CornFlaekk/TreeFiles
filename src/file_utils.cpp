@@ -1,4 +1,5 @@
 #include "file_utils.h"
+#include "directory_index.h"
 #include "localization.h"
 #include "platform_utils.h"
 #include <sstream>
@@ -11,6 +12,8 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <deque>
+#include <type_traits>
 #include <thread>
 #include <system_error>
 #include <optional>
@@ -133,6 +136,7 @@ std::string human_readable_size(std::uintmax_t bytes) {
 struct DirectorySize {
     std::uintmax_t bytes = 0;
     SizeStatus status = SizeStatus::complete;
+    std::uintmax_t files = 0;
 };
 
 std::unordered_map<fs::path, DirectorySize> dir_size_cache;
@@ -183,64 +187,136 @@ static void store_directory_size(const fs::path& path, const DirectorySize& meas
     dir_size_cache[path] = measured;
 }
 
-// Measures a tree with native listings. The first directories are read on the
-// calling thread; larger trees are shared among workers. Callbacks and `result`
-// are only touched by the calling thread or under the queue lock.
-static DirectorySize measure_with_listings(const fs::path& root, const ScanOptions& options,
-                                           ScanResult& result) {
+static IndexedDirectoryPtr find_measured(const ScanResult& result, const NativeString& key) {
+    const auto pending = result.pending_index.find(key);
+    return pending != result.pending_index.end() ? pending->second : find_indexed(key);
+}
+
+// Reports again the problems found when an indexed tree was measured.
+static void record_indexed_issues(const NativeString& root, ScanResult& result) {
+    std::vector<NativeString> pending{root};
+    while (!pending.empty()) {
+        const NativeString key = std::move(pending.back());
+        pending.pop_back();
+        const auto directory = find_measured(result, key);
+        if (!directory || directory->status == SizeStatus::complete) continue;
+        for (const auto& issue : directory->issues) record_issue(result, issue.path, issue.operation, issue.error);
+        for (const auto& child : directory->directories) pending.push_back(child_index_key(key, child.name));
+    }
+}
+
+// Measures a tree with whole-directory listings and indexes every directory in it.
+// Subtrees that are already indexed are not read again. The first directories are
+// read on the calling thread; larger trees are shared among workers. Callbacks and
+// `result` are only touched by the calling thread or under the queue lock.
+static DirectorySize measure_with_listings(const fs::path& root, const NativeString& root_key,
+                                           const ScanOptions& options, ScanResult& result) {
     constexpr size_t parallel_threshold = 32;
-    DirectorySize measured;
+    struct Item {
+        fs::path path;
+        NativeString key;
+        size_t parent;
+        std::shared_ptr<IndexedDirectory> directory;
+    };
+    constexpr size_t no_parent = static_cast<size_t>(-1);
     std::mutex mutex;
     std::condition_variable changed;
-    std::vector<fs::path> pending{root};
+    // Children always come after their parent, which makes adding up a single pass.
+    std::deque<Item> items;
+    items.push_back({root, root_key, no_parent, std::make_shared<IndexedDirectory>()});
+    std::vector<size_t> pending{0};
     size_t active = 0;
     bool stopping = false;
 
-    // Reads one directory unlocked and publishes its totals. Expects the lock held.
+    // Reads one directory unlocked and publishes it. Expects the lock held.
     const auto process_next = [&](std::unique_lock<std::mutex>& lock,
                                   std::vector<DirectoryRecord>& records) {
-        const fs::path directory = std::move(pending.back());
+        const size_t index = pending.back();
         pending.pop_back();
+        // Deque elements stay in place while others are appended.
+        Item& item = items[index];
         ++active;
         lock.unlock();
 
         bool opened = false;
-        const auto error = list_directory(directory, records, opened);
-        std::uintmax_t bytes = 0;
-        std::vector<fs::path> children;
+        const auto error = list_directory(item.path, records, opened);
+        IndexedDirectory& directory = *item.directory;
+        std::vector<Item> children;
+        size_t new_directories = 0;
         for (const auto& record : records) {
-            if (record.kind == DirectoryRecordKind::file) bytes += record.size;
-            else if (record.kind == DirectoryRecordKind::directory)
-                children.push_back(directory / record.name);
+            if (record.error) {
+                directory.issues.push_back({item.path / record.name, "entry_status", record.error});
+                directory.status = SizeStatus::partial;
+            }
+            const auto& name = record.name.native();
+            if (record.kind == DirectoryRecordKind::file) {
+                directory.files.push_back({static_cast<std::uint32_t>(directory.names.size()),
+                                           static_cast<std::uint32_t>(name.size()), record.size, record.modified});
+                directory.names += name;
+                directory.total_bytes += record.size;
+            } else if (record.kind == DirectoryRecordKind::directory) {
+                directory.directories.push_back({name, record.modified});
+                NativeString key = child_index_key(item.key, name);
+                if (const auto known = find_indexed(key)) {
+                    directory.total_bytes += known->total_bytes;
+                    directory.total_files += known->total_files;
+                    if (known->status != SizeStatus::complete) directory.status = SizeStatus::partial;
+                } else {
+                    children.push_back({item.path / record.name, std::move(key), index,
+                                        std::make_shared<IndexedDirectory>()});
+                }
+                ++new_directories;
+            }
+        }
+        directory.total_files += directory.files.size();
+        directory.files.shrink_to_fit();
+        directory.names.shrink_to_fit();
+        if (error) {
+            directory.issues.push_back({item.path, opened ? "iterator_increment" : "directory_open", error});
+            directory.status = opened ? SizeStatus::partial : SizeStatus::unavailable;
         }
 
         lock.lock();
         --active;
-        measured.bytes += bytes;
-        result.progress.bytes_processed += bytes;
+        result.progress.bytes_processed += directory.total_bytes;
         result.progress.entries_processed += records.size();
-        result.progress.directories_processed += children.size();
-        result.progress.current_path = directory;
-        if (error) {
-            record_issue(result, directory, opened ? "iterator_increment" : "directory_open", error);
-            measured.status = !opened && directory == root
-                ? SizeStatus::unavailable : SizeStatus::partial;
+        result.progress.directories_processed += new_directories;
+        result.progress.current_path = item.path;
+        for (auto& child : children) {
+            pending.push_back(items.size());
+            items.push_back(std::move(child));
         }
-        for (auto& child : children) pending.push_back(std::move(child));
     };
     const auto finished = [&]() { return pending.empty() && active == 0; };
+    const auto finish = [&]() -> DirectorySize {
+        for (size_t index = items.size(); index-- > 0;) {
+            const auto& directory = *items[index].directory;
+            if (items[index].parent == no_parent) continue;
+            auto& parent = *items[items[index].parent].directory;
+            parent.total_bytes += directory.total_bytes;
+            parent.total_files += directory.total_files;
+            if (directory.status != SizeStatus::complete && parent.status == SizeStatus::complete)
+                parent.status = SizeStatus::partial;
+        }
+        const DirectorySize measured{items.front().directory->total_bytes, items.front().directory->status,
+                                     items.front().directory->total_files};
+        for (auto& item : items) result.pending_index[std::move(item.key)] = std::move(item.directory);
+        if (measured.status != SizeStatus::complete) record_indexed_issues(root_key, result);
+        if (!options.defer_cache_updates) {
+            add_to_index(result.pending_index);
+            result.pending_index.clear();
+        }
+        return measured;
+    };
 
     std::unique_lock<std::mutex> lock(mutex);
     std::vector<DirectoryRecord> records;
     while (!finished() && pending.size() < parallel_threshold) {
         process_next(lock, records);
         if (options.progress_callback) options.progress_callback(result.progress);
-        if (check_cancelled(options, result)) {
-            measured.status = SizeStatus::partial;
-            return measured;
-        }
+        if (check_cancelled(options, result)) return {0, SizeStatus::partial};
     }
-    if (finished()) return measured;
+    if (finished()) return finish();
 
     const auto work = [&]() {
         std::vector<DirectoryRecord> worker_records;
@@ -260,6 +336,7 @@ static DirectorySize measure_with_listings(const fs::path& root, const ScanOptio
     } catch (const std::system_error&) {
         // Continue with the threads that did start, or on this one if none did.
     }
+    bool cancelled = false;
     while (!finished()) {
         if (workers.empty()) process_next(lock, records);
         else changed.wait_for(lock, std::chrono::milliseconds(50), finished);
@@ -267,19 +344,24 @@ static DirectorySize measure_with_listings(const fs::path& root, const ScanOptio
         const ScanProgress snapshot = result.progress;
         lock.unlock();
         if (options.progress_callback) options.progress_callback(snapshot);
-        const bool cancelled = options.is_cancelled && options.is_cancelled();
+        cancelled = options.is_cancelled && options.is_cancelled();
         lock.lock();
-        if (cancelled) {
-            result.status = ScanStatus::cancelled;
-            measured.status = SizeStatus::partial;
-            break;
-        }
+        if (cancelled) break;
     }
     stopping = true;
     lock.unlock();
     changed.notify_all();
     for (auto& worker : workers) worker.join();
-    return measured;
+    if (cancelled) {
+        result.status = ScanStatus::cancelled;
+        return {0, SizeStatus::partial};
+    }
+    return finish();
+}
+
+// Tests replace single file operations, which whole-directory listings bypass.
+static bool uses_listings(const ScanOptions& options) {
+    return !options.error_injector && !options.file_size_reader && !options.last_write_time_reader;
 }
 
 static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptions& options,
@@ -287,6 +369,20 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
     DirectorySize measured;
     if (check_cancelled(options, result)) return measured;
     const fs::path normalized = dir_path.lexically_normal();
+    if (uses_listings(options)) {
+        const NativeString key = index_key(dir_path);
+        if (const auto known = find_measured(result, key)) {
+            result.progress.bytes_processed += known->total_bytes;
+            if (known->status != SizeStatus::complete) record_indexed_issues(key, result);
+            report_progress(options, result, normalized);
+            if (check_cancelled(options, result)) return {};
+            return {known->total_bytes, known->status, known->total_files};
+        }
+        ++result.progress.directories_processed;
+        report_progress(options, result, normalized);
+        if (check_cancelled(options, result)) return measured;
+        return measure_with_listings(dir_path, key, options, result);
+    }
     const bool injectable = static_cast<bool>(options.error_injector);
     if (!injectable) {
         std::optional<DirectorySize> cached_size;
@@ -306,12 +402,6 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
     ++result.progress.directories_processed;
     report_progress(options, result, normalized);
     if (check_cancelled(options, result)) return measured;
-    if (!injectable && !options.file_size_reader && has_fast_directory_listing()) {
-        measured = measure_with_listings(dir_path, options, result);
-        if (result.status != ScanStatus::cancelled && measured.status == SizeStatus::complete)
-            store_directory_size(normalized, measured, options, result);
-        return measured;
-    }
     std::error_code error = injected_error(options, dir_path, "directory_open");
     fs::directory_iterator iterator;
     if (!error) iterator = fs::directory_iterator(dir_path, fs::directory_options::none, error);
@@ -378,6 +468,7 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
                 measured.status = SizeStatus::partial;
             } else {
                 measured.bytes += bytes;
+                ++measured.files;
                 result.progress.bytes_processed += bytes;
             }
         } else if (fs::is_directory(status)) {
@@ -407,6 +498,57 @@ static DirectorySize measure_directory(const fs::path& dir_path, const ScanOptio
     if (measured.status == SizeStatus::complete && !injectable)
         store_directory_size(normalized, measured, options, result);
     return measured;
+}
+
+struct PageRange {
+    size_t first = 0;
+    size_t last = 0;
+    size_t page = 0;
+    size_t total_pages = 1;
+};
+
+// Finds the current page of a list and adds its "previous" row.
+static PageRange open_page(const fs::path& path, size_t count, int depth, int max_files,
+                           const ScanOptions& options, ScanResult& result) {
+    PageRange range;
+    range.last = count;
+    if (!options.paginate) return range;
+    const size_t page_capacity = static_cast<size_t>(max_files);
+    range.total_pages = std::max<size_t>(1, count / page_capacity + (count % page_capacity != 0));
+
+    int page = 0;
+    if (!options.reset_pagination) {
+        if (options.isolated_pagination) {
+            const auto stored = result.pagination_pages.find(path);
+            if (stored != result.pagination_pages.end()) page = stored->second;
+        } else {
+            page = resto_state.resto_page[path];
+        }
+    }
+    if (page < 0 || static_cast<size_t>(page) >= range.total_pages) {
+        page = 0;
+        if (!options.reset_pagination && !options.isolated_pagination)
+            resto_state.resto_page[path] = 0;
+    }
+    if (options.isolated_pagination) result.pagination_pages[path] = page;
+
+    range.page = static_cast<size_t>(page);
+    range.first = range.page * page_capacity;
+    range.last = range.first + std::min(page_capacity, count - range.first);
+    if (page > 0) {
+        std::string label = std::string("\u25c2\u25c2 ") + text(Text::Previous) + " (" +
+                            std::to_string(page + 1) + "/" + std::to_string(range.total_pages) + ")";
+        result.entries.push_back({"[RESTO_PREV]", label, path, 0, depth, false});
+    }
+    return range;
+}
+
+// Adds the "next" row when more pages follow.
+static void close_page(const fs::path& path, const PageRange& range, int depth, ScanResult& result) {
+    if (range.page + 1 >= range.total_pages) return;
+    std::string label = std::string("\u25b8\u25b8 ") + text(Text::Next) + " (" +
+                        std::to_string(range.page + 1) + "/" + std::to_string(range.total_pages) + ")";
+    result.entries.push_back({"[RESTO_NEXT]", label, path, 0, depth, false});
 }
 
 static void append_directory(const fs::path& path,
@@ -441,75 +583,116 @@ static void append_directory(const fs::path& path,
         }
         return modified;
     };
-    std::error_code error = injected_error(options, path, "directory_open");
-    fs::directory_iterator iterator;
-    if (!error) iterator = fs::directory_iterator(path, fs::directory_options::none, error);
-    if (error) {
-        record_issue(result, path, "directory_open", error);
-        if (depth == 0) result.status = ScanStatus::failed;
-        return;
-    }
-
-    const fs::directory_iterator end;
-    while (iterator != end) {
-        if (check_cancelled(options, result)) return;
-        const fs::path child = iterator->path();
-        ++result.progress.entries_processed;
-        error = injected_error(options, child, "entry_status");
-        fs::file_status status;
-        if (!error) status = iterator->symlink_status(error);
+    if (uses_listings(options)) {
+        std::vector<DirectoryRecord> records;
+        bool opened = false;
+        const auto error = list_directory(path, records, opened);
         if (error) {
-            record_issue(result, child, "entry_status", error);
-        } else if (fs::is_symlink(status) || is_directory_link(child)) {
-            const auto modified = options.sort.key == SortKey::mtime
-                ? read_modified_time(child) : std::optional<fs::file_time_type>{};
-            all_entries.push_back({"[LINK]", child.filename().u8string(), child, 0,
-                                   depth, false, SizeStatus::unavailable, modified});
-        } else if (fs::is_directory(status)) {
-            const auto size = measure_directory(child, options, result);
-            const bool expanded = expanded_dirs.count(child) > 0;
-            const auto modified = options.sort.key == SortKey::mtime
-                ? read_modified_time(child) : std::optional<fs::file_time_type>{};
-            all_entries.push_back({"[DIR] ", child.filename().u8string(), child,
-                                   size.bytes, depth, expanded, size.status, modified});
-        } else if (fs::is_regular_file(status)) {
-            error = injected_error(options, child, "file_size");
-            std::uintmax_t bytes = 0;
-            if (!error) {
-                if (options.file_size_reader) {
-                    try { bytes = options.file_size_reader(child); }
-                    catch (const fs::filesystem_error& ex) { error = ex.code(); }
-                    catch (...) { error = std::make_error_code(std::errc::io_error); }
+            record_issue(result, path, opened ? "iterator_increment" : "directory_open", error);
+            if (!opened) {
+                if (depth == 0) result.status = ScanStatus::failed;
+                return;
+            }
+        }
+        all_entries.reserve(records.size());
+        for (const auto& record : records) {
+            if (check_cancelled(options, result)) return;
+            const fs::path child = path / record.name;
+            ++result.progress.entries_processed;
+            if (record.error) record_issue(result, child, "entry_status", record.error);
+            if (options.sort.key == SortKey::mtime && !record.modified && !record.error &&
+                (record.kind == DirectoryRecordKind::file || record.kind == DirectoryRecordKind::directory))
+                record_issue(result, child, "last_write_time", std::make_error_code(std::errc::io_error));
+            const std::string name = record.name.u8string();
+            if (record.kind == DirectoryRecordKind::link) {
+                all_entries.push_back({"[LINK]", name, child, 0, depth, false,
+                                       SizeStatus::unavailable, record.modified});
+            } else if (record.kind == DirectoryRecordKind::directory) {
+                const auto size = measure_directory(child, options, result);
+                all_entries.push_back({"[DIR] ", name, child, size.bytes, depth, expanded_dirs.count(child) > 0,
+                                       size.status, record.modified, size.files});
+            } else if (record.kind == DirectoryRecordKind::file) {
+                all_entries.push_back({"[FILE]", name, child, record.size, depth, false,
+                                       record.error ? SizeStatus::unavailable : SizeStatus::complete,
+                                       record.modified});
+                result.progress.bytes_processed += record.size;
+            }
+            report_progress(options, result, child);
+        }
+    } else {
+        std::error_code error = injected_error(options, path, "directory_open");
+        fs::directory_iterator iterator;
+        if (!error) iterator = fs::directory_iterator(path, fs::directory_options::none, error);
+        if (error) {
+            record_issue(result, path, "directory_open", error);
+            if (depth == 0) result.status = ScanStatus::failed;
+            return;
+        }
+
+        const fs::directory_iterator end;
+        while (iterator != end) {
+            if (check_cancelled(options, result)) return;
+            const fs::path child = iterator->path();
+            ++result.progress.entries_processed;
+            error = injected_error(options, child, "entry_status");
+            fs::file_status status;
+            if (!error) status = iterator->symlink_status(error);
+            if (error) {
+                record_issue(result, child, "entry_status", error);
+            } else if (fs::is_symlink(status) || is_directory_link(child)) {
+                const auto modified = options.sort.key == SortKey::mtime
+                    ? read_modified_time(child) : std::optional<fs::file_time_type>{};
+                all_entries.push_back({"[LINK]", child.filename().u8string(), child, 0,
+                                       depth, false, SizeStatus::unavailable, modified});
+            } else if (fs::is_directory(status)) {
+                const auto size = measure_directory(child, options, result);
+                const bool expanded = expanded_dirs.count(child) > 0;
+                const auto modified = options.sort.key == SortKey::mtime
+                    ? read_modified_time(child) : std::optional<fs::file_time_type>{};
+                all_entries.push_back({"[DIR] ", child.filename().u8string(), child,
+                                       size.bytes, depth, expanded, size.status, modified, size.files});
+            } else if (fs::is_regular_file(status)) {
+                error = injected_error(options, child, "file_size");
+                std::uintmax_t bytes = 0;
+                if (!error) {
+                    if (options.file_size_reader) {
+                        try { bytes = options.file_size_reader(child); }
+                        catch (const fs::filesystem_error& ex) { error = ex.code(); }
+                        catch (...) { error = std::make_error_code(std::errc::io_error); }
+                    } else {
+                        bytes = fs::file_size(child, error);
+                    }
+                }
+                if (error) {
+                    record_issue(result, child, "file_size", error);
+                    const auto modified = options.sort.key == SortKey::mtime
+                        ? read_modified_time(child) : std::optional<fs::file_time_type>{};
+                    all_entries.push_back({"[FILE]", child.filename().u8string(), child, 0,
+                                           depth, false, SizeStatus::unavailable, modified});
                 } else {
-                    bytes = fs::file_size(child, error);
+                    const auto modified = options.sort.key == SortKey::mtime
+                        ? read_modified_time(child) : std::optional<fs::file_time_type>{};
+                    all_entries.push_back({"[FILE]", child.filename().u8string(), child, bytes,
+                                           depth, false, SizeStatus::complete, modified});
+                    result.progress.bytes_processed += bytes;
                 }
             }
+            report_progress(options, result, child);
+            if (check_cancelled(options, result)) return;
+
+            error.clear();
+            iterator.increment(error);
             if (error) {
-                record_issue(result, child, "file_size", error);
-                const auto modified = options.sort.key == SortKey::mtime
-                    ? read_modified_time(child) : std::optional<fs::file_time_type>{};
-                all_entries.push_back({"[FILE]", child.filename().u8string(), child, 0,
-                                       depth, false, SizeStatus::unavailable, modified});
-            } else {
-                const auto modified = options.sort.key == SortKey::mtime
-                    ? read_modified_time(child) : std::optional<fs::file_time_type>{};
-                all_entries.push_back({"[FILE]", child.filename().u8string(), child, bytes,
-                                       depth, false, SizeStatus::complete, modified});
-                result.progress.bytes_processed += bytes;
+                record_issue(result, child, "iterator_increment", error);
+                break;
             }
         }
-        report_progress(options, result, child);
-        if (check_cancelled(options, result)) return;
 
-        error.clear();
-        iterator.increment(error);
-        if (error) {
-            record_issue(result, child, "iterator_increment", error);
-            break;
-        }
     }
 
     if (check_cancelled(options, result)) return;
+    if (depth == 0)
+        for (const auto& entry : all_entries) result.total_bytes += entry.size;
     std::sort(all_entries.begin(), all_entries.end(), [&](const EntryInfo& a, const EntryInfo& b) {
         return entry_less(a, b, options.sort);
     });
@@ -533,42 +716,8 @@ static void append_directory(const fs::path& path,
             }));
     }
 
-    size_t start_idx = 0;
-    size_t end_idx = all_entries.size();
-    size_t total_pages = 1;
-    int page = 0;
-    if (options.paginate) {
-        const size_t page_capacity = static_cast<size_t>(max_files);
-        total_pages = all_entries.size() / page_capacity
-                    + (all_entries.size() % page_capacity != 0);
-        if (total_pages == 0) total_pages = 1;
-
-        if (!options.reset_pagination) {
-            if (options.isolated_pagination) {
-                const auto stored = result.pagination_pages.find(path);
-                if (stored != result.pagination_pages.end()) page = stored->second;
-            } else {
-                page = resto_state.resto_page[path];
-            }
-        }
-        if (page < 0 || static_cast<size_t>(page) >= total_pages) {
-            page = 0;
-            if (!options.reset_pagination && !options.isolated_pagination)
-                resto_state.resto_page[path] = 0;
-        }
-        if (options.isolated_pagination) result.pagination_pages[path] = page;
-
-        start_idx = static_cast<size_t>(page) * page_capacity;
-        end_idx = start_idx + std::min(page_capacity, all_entries.size() - start_idx);
-
-        if (total_pages > 1 && page > 0) {
-            std::string label = std::string("\u25c2\u25c2 ") + text(Text::Previous) + " (" +
-                                std::to_string(page + 1) + "/" + std::to_string(total_pages) + ")";
-            result.entries.push_back({"[RESTO_PREV]", label, path, 0, depth, false});
-        }
-    }
-
-    for (size_t index = start_idx; index < end_idx; ++index) {
+    const PageRange range = open_page(path, all_entries.size(), depth, max_files, options, result);
+    for (size_t index = range.first; index < range.last; ++index) {
         if (check_cancelled(options, result)) return;
         result.entries.push_back(all_entries[index]);
         if (all_entries[index].type == "[DIR] " && all_entries[index].expanded) {
@@ -578,11 +727,140 @@ static void append_directory(const fs::path& path,
         }
     }
 
-    if (options.paginate && static_cast<size_t>(page) + 1 < total_pages) {
-        std::string label = std::string("\u25b8\u25b8 ") + text(Text::Next) + " (" +
-                            std::to_string(page + 1) + "/" + std::to_string(total_pages) + ")";
-        result.entries.push_back({"[RESTO_NEXT]", label, path, 0, depth, false});
+    close_page(path, range, depth, result);
+}
+
+static wchar_t fold_letter(wchar_t letter) {
+    if (letter < 0x80) return letter >= L'A' && letter <= L'Z' ? static_cast<wchar_t>(letter + 32) : letter;
+#ifdef _WIN32
+    // Accented Latin letters match their plain ones, as in the path suggestions.
+    static constexpr char plain[] =
+        "aaaaaa\0ceeeeiiii\0nooooo\0ouuuuy\0\0aaaaaa\0ceeeeiiii\0nooooo\0ouuuuy\0y";
+    if (letter >= 0xc0 && letter <= 0xff && plain[letter - 0xc0])
+        return static_cast<wchar_t>(plain[letter - 0xc0]);
+#endif
+    return letter;
+}
+
+static bool contains_folded(const NativeString::value_type* value, size_t length, const NativeString& folded) {
+    using Unsigned = std::make_unsigned_t<NativeString::value_type>;
+    if (folded.empty()) return true;
+    for (size_t start = 0; start + folded.size() <= length; ++start) {
+        size_t offset = 0;
+        while (offset < folded.size() &&
+               fold_letter(static_cast<wchar_t>(static_cast<Unsigned>(value[start + offset]))) ==
+               static_cast<wchar_t>(static_cast<Unsigned>(folded[offset]))) ++offset;
+        if (offset == folded.size()) return true;
     }
+    return false;
+}
+
+static NativeString folded_native(const std::string& value) {
+    using Unsigned = std::make_unsigned_t<NativeString::value_type>;
+    NativeString folded = fs::u8path(value).native();
+    for (auto& letter : folded)
+        letter = static_cast<NativeString::value_type>(fold_letter(static_cast<wchar_t>(static_cast<Unsigned>(letter))));
+    return folded;
+}
+
+// Lists the files of the whole tree, or everything that matches the filter.
+static void append_flat_view(const fs::path& root, int max_files, const ScanOptions& options, ScanResult& result) {
+    const auto measured = measure_directory(root, options, result);
+    if (result.status == ScanStatus::cancelled) return;
+    if (measured.status == SizeStatus::unavailable) {
+        result.status = ScanStatus::failed;
+        return;
+    }
+    result.total_bytes = measured.bytes;
+
+    struct Folder {
+        NativeString key;
+        NativeString relative; // ends in a separator, except for the root
+        IndexedDirectoryPtr directory;
+    };
+    struct Match {
+        std::uint32_t folder;
+        std::uint32_t index;
+        bool is_directory;
+        std::uintmax_t size;
+        std::optional<fs::file_time_type> modified;
+    };
+    const bool filtering = filter_is_active(options.filter);
+    const NativeString wanted_text = folded_native(options.filter.text);
+    const std::string wanted_extension = normalized_extension(options.filter.extension);
+    const NativeString extension = wanted_extension.empty()
+        ? NativeString() : folded_native("." + wanted_extension);
+    const auto matches = [&](const NativeString::value_type* name, size_t length) {
+        if (!extension.empty() && (length <= extension.size() ||
+            !contains_folded(name + length - extension.size(), extension.size(), extension))) return false;
+        return contains_folded(name, length, wanted_text);
+    };
+
+    std::vector<Folder> folders;
+    std::vector<Match> found;
+    const NativeString root_key = index_key(root);
+    folders.push_back({root_key, {}, find_measured(result, root_key)});
+    for (size_t position = 0; position < folders.size(); ++position) {
+        if (position % 1024 == 0 && check_cancelled(options, result)) return;
+        const auto directory = folders[position].directory;
+        if (!directory) continue;
+        const auto folder = static_cast<std::uint32_t>(position);
+        for (std::uint32_t index = 0; index < directory->files.size(); ++index) {
+            const auto& file = directory->files[index];
+            if (!filtering || matches(directory->names.data() + file.name_offset, file.name_length))
+                found.push_back({folder, index, false, file.size, file.modified});
+        }
+        for (std::uint32_t index = 0; index < directory->directories.size(); ++index) {
+            const auto& child = directory->directories[index];
+            Folder next;
+            next.key = child_index_key(folders[position].key, child.name);
+            next.relative = folders[position].relative + child.name + fs::path::preferred_separator;
+            next.directory = find_measured(result, next.key);
+            if (filtering && extension.empty() && matches(child.name.data(), child.name.size()))
+                found.push_back({folder, index, true, next.directory ? next.directory->total_bytes : 0, child.modified});
+            folders.push_back(std::move(next));
+        }
+    }
+
+    const auto name_of = [&](const Match& match) {
+        const auto& directory = *folders[match.folder].directory;
+        if (match.is_directory) return directory.directories[match.index].name;
+        const auto& file = directory.files[match.index];
+        return directory.names.substr(file.name_offset, file.name_length);
+    };
+    const bool ascending = options.sort.order == SortOrder::asc;
+    const auto before = [&](const Match& left, const Match& right) {
+        if (options.sort.key == SortKey::size && left.size != right.size)
+            return ascending ? left.size < right.size : left.size > right.size;
+        if (options.sort.key == SortKey::mtime) {
+            if (left.modified.has_value() != right.modified.has_value()) return left.modified.has_value();
+            if (left.modified && *left.modified != *right.modified)
+                return ascending ? *left.modified < *right.modified : *left.modified > *right.modified;
+        }
+        const auto left_name = name_of(left), right_name = name_of(right);
+        if (left_name != right_name)
+            return options.sort.key == SortKey::name && !ascending ? right_name < left_name : left_name < right_name;
+        return folders[left.folder].relative < folders[right.folder].relative;
+    };
+
+    result.matching_files = found.size();
+    const PageRange range = open_page(root, found.size(), 0, max_files, options, result);
+    if (check_cancelled(options, result)) return;
+    // Only the shown page needs an order.
+    std::partial_sort(found.begin(), found.begin() + static_cast<std::ptrdiff_t>(range.last), found.end(), before);
+    for (size_t position = range.first; position < range.last; ++position) {
+        const auto& match = found[position];
+        const fs::path relative = folders[match.folder].relative + name_of(match);
+        EntryInfo entry{match.is_directory ? "[DIR] " : "[FILE]", relative.u8string(), root / relative,
+                        match.size, 0, false, SizeStatus::complete, match.modified};
+        if (match.is_directory) {
+            const auto directory = find_measured(result, child_index_key(folders[match.folder].key, name_of(match)));
+            entry.size_status = directory ? directory->status : SizeStatus::unavailable;
+            entry.files = directory ? directory->total_files : 0;
+        }
+        result.entries.push_back(std::move(entry));
+    }
+    close_page(root, range, 0, result);
 }
 
 ScanResult scan_tree_entries(const fs::path& requested_path,
@@ -621,7 +899,8 @@ ScanResult scan_tree_entries(const fs::path& requested_path,
     }
 
     try {
-        append_directory(root, expanded_dirs, 0, max_files, options, result);
+        if (options.view == ScanView::files) append_flat_view(root, max_files, options, result);
+        else append_directory(root, expanded_dirs, 0, max_files, options, result);
     } catch (const fs::filesystem_error& ex) {
         if (result.status != ScanStatus::cancelled) {
             record_issue(result, ex.path1().empty() ? root : ex.path1(), "scan", ex.code());
@@ -701,13 +980,19 @@ std::set<fs::path>& get_expanded_dirs() {
     return expanded_dirs;
 }
 
+void forget_directory_sizes(const fs::path& path) {
+    forget_indexed(path);
+}
+
 void clear_dir_size_cache() {
+    clear_index();
     std::lock_guard<std::mutex> lock(cache_mutex);
     dir_size_cache.clear();
 }
 
 void commit_scan_cache(const ScanResult& result) {
     if (result.status == ScanStatus::cancelled || result.status == ScanStatus::failed) return;
+    add_to_index(result.pending_index);
     std::lock_guard<std::mutex> lock(cache_mutex);
     for (const auto& item : result.pending_cache_updates) {
         if (item.status == SizeStatus::complete)

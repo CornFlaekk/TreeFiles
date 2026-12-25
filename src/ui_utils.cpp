@@ -80,7 +80,9 @@ MouseInput read_mouse() {
         last_press = input.double_click ? std::chrono::steady_clock::time_point{} : now;
         last_x = event.x;
         last_y = event.y;
-    } else if (event.bstate & BUTTON1_RELEASED) input.kind = MouseKind::release;
+        input.control = (event.bstate & BUTTON_CTRL) != 0;
+    } else if (event.bstate & BUTTON3_PRESSED) input.kind = MouseKind::menu;
+    else if (event.bstate & BUTTON1_RELEASED) input.kind = MouseKind::release;
     // PDCurses reports movement without any button flag.
     else if (event.bstate == 0 || (event.bstate & REPORT_MOUSE_POSITION)) input.kind = MouseKind::move;
     return input;
@@ -157,6 +159,10 @@ static std::string filter_summary(const FilterOptions& filter, size_t matching_f
            std::to_string(matching_files) + ")";
 }
 
+static ViewContext view_context;
+
+void set_view_context(const ViewContext& context) { view_context = context; }
+
 void draw_header(int cols, const std::filesystem::path& current_path, int page, int total_pages,
                  SortOptions sort, const FilterOptions& filter, size_t matching_files) {
     hotspots.clear();
@@ -182,6 +188,8 @@ void draw_header(int cols, const std::filesystem::path& current_path, int page, 
     const Text sort_text = sort.key == SortKey::size ? Text::SortSize
         : sort.key == SortKey::name ? Text::SortName : Text::SortMtime;
     std::string right_status = filter_summary(filter, matching_files);
+    if (view_context.flat && right_status.empty())
+        right_status = std::string(text(Text::FilesLabel)) + ": " + std::to_string(matching_files);
     const int filter_width = display_width(right_status);
     if (!right_status.empty()) right_status += " | ";
     const int sort_start = display_width(right_status);
@@ -207,21 +215,31 @@ void draw_header(int cols, const std::filesystem::path& current_path, int page, 
     }
 }
 
-static FooterTarget footer_target = FooterTarget::none;
-static bool footer_filtered = false;
-static bool footer_warnings = false;
-
-void set_footer_context(FooterTarget target, bool filtered, bool warnings) {
-    footer_target = target;
-    footer_filtered = filtered;
-    footer_warnings = warnings;
-}
-
 struct Shortcut {
     std::string key_name;
-    const char* action;
+    std::string action;
     int key;
 };
+
+std::map<std::filesystem::path, std::uintmax_t> outermost_marked() {
+    std::map<std::filesystem::path, std::uintmax_t> items;
+    for (const auto& [path, size] : view_context.marked) {
+        bool inside = false;
+        for (auto parent = path.parent_path(); !inside && parent != parent.parent_path(); parent = parent.parent_path())
+            inside = view_context.marked.count(parent) > 0;
+        if (!inside) items[path] = size;
+    }
+    return items;
+}
+
+std::string delete_label() {
+    std::string label = text(Text::DeleteAction);
+    const auto items = outermost_marked();
+    if (items.empty()) return label;
+    std::uintmax_t bytes = 0;
+    for (const auto& [path, size] : items) bytes += size;
+    return label + " " + std::to_string(items.size()) + " (" + human_readable_size(bytes) + ")";
+}
 
 static int shortcut_width(const Shortcut& shortcut) {
     return display_width(shortcut.key_name) + 3 + display_width(shortcut.action);
@@ -231,18 +249,20 @@ static int shortcut_width(const Shortcut& shortcut) {
 // moves. The help popup keeps whatever does not fit.
 static std::vector<Shortcut> footer_shortcuts(int cols) {
     std::vector<Shortcut> shortcuts;
-    if (footer_target != FooterTarget::none) {
-        const Text action = footer_target == FooterTarget::directory ? Text::EnterAction
-            : footer_target == FooterTarget::file ? Text::OpenAction : Text::MoreEntriesAction;
+    if (view_context.target != FooterTarget::none) {
+        const Text action = view_context.target == FooterTarget::directory ? Text::EnterAction
+            : view_context.target == FooterTarget::file ? Text::OpenAction : Text::MoreEntriesAction;
         shortcuts.push_back({text(Text::KeyEnter), text(action), '\n'});
     }
-    shortcuts.push_back({text(Text::KeyBackspace), text(Text::ParentAction), KEY_BACKSPACE});
-    if (footer_target == FooterTarget::directory || footer_target == FooterTarget::file)
-        shortcuts.push_back({text(Text::KeyDelete), text(Text::DeleteAction), KEY_DC});
+    shortcuts.push_back({text(Text::KeyBackspace), text(view_context.flat ? Text::TreeAction : Text::ParentAction), KEY_BACKSPACE});
+    if (view_context.target == FooterTarget::directory || view_context.target == FooterTarget::file)
+        shortcuts.push_back({text(Text::KeyDelete), delete_label(), KEY_DC});
+    if (!view_context.marked.empty()) shortcuts.push_back({"Esc", text(Text::UnmarkAction), 27});
+    if (!view_context.flat) shortcuts.push_back({"A", text(Text::LargestAction), 'a'});
     shortcuts.push_back({"S", text(Text::SortAction), 's'});
     shortcuts.push_back({"/", text(Text::SearchAction), '/'});
-    if (footer_filtered) shortcuts.push_back({"F", text(Text::ClearSearchAction), 'f'});
-    if (footer_warnings) shortcuts.push_back({"W", text(Text::WarningsAction), 'w'});
+    if (view_context.filtered) shortcuts.push_back({"F", text(Text::ClearSearchAction), 'f'});
+    if (view_context.warnings) shortcuts.push_back({"W", text(Text::WarningsAction), 'w'});
     shortcuts.push_back({"?", text(Text::HelpAction), '?'});
     shortcuts.push_back({"Q", text(Text::QuitAction), 'q'});
 
@@ -252,7 +272,7 @@ static std::vector<Shortcut> footer_shortcuts(int cols) {
         return width;
     };
     // Least needed first.
-    for (const int key : {int('s'), int('q'), int('w'), int('/'), int('f'), KEY_DC, KEY_BACKSPACE, int('\n')}) {
+    for (const int key : {int('s'), int('q'), int('w'), int('a'), int('/'), int('f'), 27, KEY_DC, KEY_BACKSPACE, int('\n')}) {
         if (total_width() <= cols - 4) break;
         shortcuts.erase(std::remove_if(shortcuts.begin(), shortcuts.end(),
             [key](const Shortcut& shortcut) { return shortcut.key == key; }), shortcuts.end());
@@ -264,7 +284,7 @@ static void draw_shortcut(WINDOW* win, int row, int column, const Shortcut& shor
     wattron(win, A_REVERSE);
     mvwaddstr(win, row, column, (" " + shortcut.key_name + " ").c_str());
     wattroff(win, A_REVERSE);
-    mvwaddstr(win, row, column + std::max(key_width, display_width(shortcut.key_name)) + 3, shortcut.action);
+    mvwaddstr(win, row, column + std::max(key_width, display_width(shortcut.key_name)) + 3, shortcut.action.c_str());
 }
 
 int footer_height() {
@@ -374,33 +394,40 @@ static std::string build_tree_prefix(const std::vector<EntryInfo>& entries, int 
     return prefix;
 }
 
-void print_directory_entries(const std::vector<EntryInfo>& entries, int selected, int scroll_offset, int visible_rows, int total_entries, int start_row, int start_col) {
-    if (entries.empty()) return;
-
-    int cols = getmaxx(stdscr);
-    int content_cols = cols - 2;
-
-    std::vector<std::uintmax_t> parent_sizes(entries.size(), 0);
-    for (size_t i = 0; i < entries.size(); ++i) {
-        int my_depth = entries[i].depth;
-        if (my_depth == 0) {
-            for (const auto& e : entries) {
-                if (e.depth == 0) parent_sizes[i] += e.size;
-            }
-        } else {
-            for (int j = i - 1; j >= 0; --j) {
-                if (entries[j].depth == my_depth - 1) {
-                    for (size_t k = j + 1; k < entries.size() && entries[k].depth >= my_depth; ++k) {
-                        if (entries[k].depth == my_depth)
-                            parent_sizes[i] += entries[k].size;
-                        if (entries[k].depth < my_depth) break;
-                    }
-                    break;
-                }
-            }
-        }
-        if (parent_sizes[i] == 0) parent_sizes[i] = 1;
+// Draws complete UTF-8 characters until `end_col`, colored as the bar where it reaches.
+static int draw_over_bar(int row, int col, int end_col, int bar_end, const std::string& value) {
+    for (size_t c = 0; c < value.size() && col < end_col;) {
+        size_t next = c + 1;
+        while (next < value.size() && (static_cast<unsigned char>(value[next]) & 0xc0) == 0x80) ++next;
+        const int pair = col < bar_end ? 2 : 1;
+        attron(COLOR_PAIR(pair));
+        mvaddnstr(row, col, value.c_str() + c, static_cast<int>(next - c));
+        attroff(COLOR_PAIR(pair));
+        const int next_col = getcurx(stdscr);
+        if (next_col < col) break;
+        col = next_col;
+        c = next;
     }
+    return col;
+}
+
+static void draw_right(int row, int end_col, const std::string& value) {
+    mvaddstr(row, end_col - display_width(value), value.c_str());
+}
+
+void print_directory_entries(const std::vector<EntryInfo>& entries, int selected, int scroll_offset, int visible_rows, int total_entries, int start_row, int start_col) {
+    const int cols = getmaxx(stdscr);
+    const bool flat = view_context.flat;
+
+    // Data columns appear as they fit: share of the folder, date and number of files.
+    constexpr int percent_width = 5, date_width = 16, files_width = 17;
+    const int right_edge = cols - 2;
+    const bool show_percent = cols >= 70, show_date = cols >= 95;
+    const bool show_files = cols >= 115 && !flat;
+    const int date_end = right_edge;
+    const int files_end = date_end - (show_date ? date_width + 2 : 0);
+    const int percent_end = files_end - (show_files ? files_width + 2 : 0);
+    const int text_end = percent_end - (show_percent ? percent_width + 2 : 0);
 
     // Scrollbar thumb position
     int thumb_pos = start_row;
@@ -409,43 +436,37 @@ void print_directory_entries(const std::vector<EntryInfo>& entries, int selected
         thumb_size = std::max(1, visible_rows * visible_rows / total_entries);
         thumb_pos = start_row + (scroll_offset * (visible_rows - thumb_size)) / std::max(1, total_entries - visible_rows);
     }
+    std::uintmax_t largest = 1;
+    if (flat) for (const auto& entry : entries) largest = std::max(largest, entry.size);
 
     for (int i = 0; i < visible_rows; ++i) {
-        int idx = scroll_offset + i;
-        int bar_row = start_row + i;
-
-        // Left border
+        const int idx = scroll_offset + i;
+        const int bar_row = start_row + i;
         mvaddch(bar_row, 0, ACS_VLINE);
+        const bool thumb = total_entries > visible_rows && bar_row >= thumb_pos && bar_row < thumb_pos + thumb_size;
+        mvaddch(bar_row, cols - 1, thumb ? ACS_CKBOARD : ACS_VLINE);
 
-        // Right border / scrollbar
-        if (total_entries > visible_rows) {
-            if (bar_row >= thumb_pos && bar_row < thumb_pos + thumb_size) {
-                mvaddch(bar_row, cols - 1, ACS_CKBOARD);
-            } else {
-                mvaddch(bar_row, cols - 1, ACS_VLINE);
-            }
-        } else {
-            mvaddch(bar_row, cols - 1, ACS_VLINE);
+        if (idx >= static_cast<int>(entries.size())) continue;
+        const auto& e = entries[idx];
+        const bool is_nav = e.type == "[RESTO_NEXT]" || e.type == "[RESTO_PREV]";
+        const bool is_dir = e.type == "[DIR] ";
+        const bool marked = !is_nav && view_context.marked.count(e.full_path) > 0;
+        if (marked) {
+            attron(A_BOLD);
+            mvaddch(bar_row, 1, '*');
+            attroff(A_BOLD);
         }
 
-        if (idx >= (int)entries.size()) continue;
-        const auto& e = entries[idx];
-
-        bool is_nav = (e.type == "[RESTO_NEXT]" || e.type == "[RESTO_PREV]");
-        bool is_dir = (e.type == "[DIR] ");
-
-        std::string tree_prefix = build_tree_prefix(entries, idx);
-        // The last dash of a directory shows its state and is where a click toggles it.
-        if (is_dir) tree_prefix.replace(tree_prefix.size() - 4, 3, e.expanded ? "\u25be" : "\u25b8");
-        // Display width: tree chars are 1 column each, spaces are 1 column
-        // Prefix: [1-char-bar + 4 spaces]*depth + [1-char-branch + 3 dashes + 1 space]
-        int indent_width = 5 * (e.depth + 1);
-        int bar_col = start_col + indent_width;
-
-        // Draw tree prefix
-        attron(COLOR_PAIR(1));
-        mvaddstr(bar_row, start_col, tree_prefix.c_str());
-        attroff(COLOR_PAIR(1));
+        int bar_col = start_col;
+        if (!flat) {
+            std::string tree_prefix = build_tree_prefix(entries, idx);
+            // The last dash of a directory shows its state and is where a click toggles it.
+            if (is_dir) tree_prefix.replace(tree_prefix.size() - 4, 3, e.expanded ? "\u25be" : "\u25b8");
+            attron(COLOR_PAIR(1));
+            mvaddstr(bar_row, start_col, tree_prefix.c_str());
+            attroff(COLOR_PAIR(1));
+            bar_col += 5 * (e.depth + 1);
+        }
 
         if (is_nav) {
             if (idx == selected) attron(A_REVERSE);
@@ -453,45 +474,191 @@ void print_directory_entries(const std::vector<EntryInfo>& entries, int selected
             mvaddstr(bar_row, bar_col, e.name.c_str());
             attroff(A_BOLD);
             if (idx == selected) attroff(A_REVERSE);
-        } else {
-            double percent = e.size_status == SizeStatus::unavailable
-                ? 0.0 : std::min(1.0, (double)e.size / parent_sizes[idx]);
-            int bar_width = std::max(1, (int)((content_cols - start_col - indent_width) * percent));
-
-            attron(COLOR_PAIR(2));
-            for (int b = 0; b < bar_width; ++b) {
-                mvaddch(bar_row, bar_col + b, ACS_CKBOARD);
-            }
-            attroff(COLOR_PAIR(2));
-
-            std::string size_str = e.size_status == SizeStatus::unavailable
-                ? text(Text::SizeUnavailable) : human_readable_size(e.size);
-            if (e.size_status == SizeStatus::partial) size_str += " (" + std::string(text(Text::SizePartial)) + ")";
-            std::string name_str = e.name;
-            if (is_dir) name_str += "/";
-            if (e.type == "[LINK]") name_str += " @";
-            std::string entry_text = name_str + "  " + size_str;
-
-            if (idx == selected) attron(A_REVERSE);
-            int col = bar_col;
-            for (size_t c = 0; c < entry_text.size() && col < cols - 2;) {
-                // Send a complete UTF-8 character to either curses backend.
-                size_t next = c + 1;
-                while (next < entry_text.size() &&
-                       (static_cast<unsigned char>(entry_text[next]) & 0xc0) == 0x80)
-                    ++next;
-                int pair = (col - bar_col < bar_width) ? 2 : 1;
-                attron(COLOR_PAIR(pair));
-                mvaddnstr(bar_row, col, entry_text.c_str() + c, static_cast<int>(next - c));
-                attroff(COLOR_PAIR(pair));
-                int next_col = getcurx(stdscr);
-                if (next_col < col) break;
-                col = next_col;
-                c = next;
-            }
-            if (idx == selected) attroff(A_REVERSE);
+            continue;
         }
+
+        const int parent = flat || e.depth == 0 ? -1 : find_ancestor(entries, idx, e.depth - 1);
+        const std::uintmax_t whole = std::max<std::uintmax_t>(1, parent >= 0 ? entries[parent].size : view_context.total_bytes);
+        const bool known = e.size_status != SizeStatus::unavailable;
+        const double share = known ? std::min(1.0, static_cast<double>(e.size) / static_cast<double>(whole)) : 0.0;
+        // Single files are tiny next to a whole tree, so there they compare with the largest.
+        const double length = flat && known ? static_cast<double>(e.size) / static_cast<double>(largest) : share;
+        const int bar_width = std::max(1, static_cast<int>((text_end - bar_col) * std::min(1.0, length)));
+        attron(COLOR_PAIR(2));
+        for (int b = 0; b < bar_width && bar_col + b < text_end; ++b) mvaddch(bar_row, bar_col + b, ACS_CKBOARD);
+        attroff(COLOR_PAIR(2));
+
+        std::string size_str = known ? human_readable_size(e.size) : text(Text::SizeUnavailable);
+        if (e.size_status == SizeStatus::partial) size_str += " (" + std::string(text(Text::SizePartial)) + ")";
+        std::string name = e.name, folder;
+        if (flat) {
+            const size_t separator = name.find_last_of("/\\");
+            if (separator != std::string::npos) {
+                folder = name.substr(0, separator);
+                name.erase(0, separator + 1);
+            }
+        }
+        if (is_dir) name += "/";
+        if (e.type == "[LINK]") name += " @";
+
+        const attr_t emphasis = idx == selected ? A_REVERSE : A_NORMAL;
+        attron(emphasis);
+        const int end = draw_over_bar(bar_row, bar_col, text_end, bar_col + bar_width, name + "  " + size_str);
+        attroff(emphasis);
+        if (!folder.empty()) draw_over_bar(bar_row, end + 3, text_end, bar_col + bar_width, folder);
+
+        attron(COLOR_PAIR(1));
+        if (show_percent && known) {
+            const int percent = static_cast<int>(share * 100 + 0.5);
+            draw_right(bar_row, percent_end, (percent == 0 && e.size > 0 ? "<1" : std::to_string(percent)) + " %");
+        }
+        const std::string unit = text(Text::FilesColumn); // the plural only adds an s
+        if (show_files && is_dir && known)
+            draw_right(bar_row, files_end, std::to_string(e.files) + " " + unit.substr(0, unit.size() - (e.files == 1)));
+        if (show_date && e.modified) draw_right(bar_row, date_end, format_modified(*e.modified));
+        attroff(COLOR_PAIR(1));
     }
+    if (entries.empty()) mvaddstr(start_row, start_col, text(Text::NothingToShow));
+}
+
+int context_menu(int x, int y, const std::vector<MenuItem>& items) {
+    int rows = 0, cols = 0;
+    getmaxyx(stdscr, rows, cols);
+    int width = 0;
+    for (const auto& item : items) width = std::max(width, display_width(item.label));
+    width += 4;
+    const int height = static_cast<int>(items.size()) + 2;
+    if (items.empty() || height > rows || width > cols) return ERR;
+    WINDOW* win = newwin(height, width, std::clamp(y, 0, rows - height), std::clamp(x, 0, cols - width));
+    if (!win) return ERR;
+    keypad(win, TRUE);
+    const int count = static_cast<int>(items.size());
+    int selected = 0;
+    int chosen = ERR;
+    while (true) {
+        werase(win);
+        box(win, 0, 0);
+        for (int index = 0; index < count; ++index) {
+            const std::string label = " " + items[index].label + std::string(width - 3 - display_width(items[index].label), ' ');
+            if (index == selected) wattron(win, A_REVERSE);
+            mvwaddstr(win, index + 1, 1, label.c_str());
+            if (index == selected) wattroff(win, A_REVERSE);
+        }
+        wrefresh(win);
+        const int ch = wgetch(win);
+        if (ch == KEY_MOUSE) {
+            int click_x = 0, click_y = 0;
+            bool inside = false;
+            if (!popup_click(win, click_x, click_y, inside)) continue;
+            if (!inside) break;
+            if (click_y < 1 || click_y > count) continue;
+            chosen = items[click_y - 1].key;
+            break;
+        }
+        if (ch == KEY_UP || ch == 'k') selected = (selected + count - 1) % count;
+        else if (ch == KEY_DOWN || ch == 'j') selected = (selected + 1) % count;
+        else if (ch == '\n' || ch == KEY_ENTER) {
+            chosen = items[selected].key;
+            break;
+        } else if (ch == 27 || ch == '\t' || ch == 'q') break;
+    }
+    close_popup(win);
+    return chosen;
+}
+
+std::optional<std::filesystem::path> choose_location() {
+    struct Place {
+        std::filesystem::path path;
+        std::string name;
+        DriveInfo drive;
+    };
+    std::vector<Place> places;
+    const auto home = home_directory();
+    std::error_code error;
+    const auto current = std::filesystem::current_path(error);
+    if (!home.empty()) places.push_back({home, std::string(text(Text::UserFolder)) + "  " + home.u8string(), {}});
+    if (!error && current != home)
+        places.push_back({current, std::string(text(Text::CurrentFolder)) + "  " + current.u8string(), {}});
+    const int folders = static_cast<int>(places.size());
+    int name_width = 0;
+    for (auto& drive : ready_drives()) {
+        std::string name = drive.root.u8string();
+        if (!drive.label.empty()) name += "  " + drive.label;
+        name_width = std::max(name_width, display_width(name));
+        places.push_back({drive.root, std::move(name), std::move(drive)});
+    }
+    const int count = static_cast<int>(places.size());
+    if (count == 0) return std::nullopt;
+
+    int selected = 0, first = 0;
+    keypad(stdscr, TRUE);
+    wtimeout(stdscr, -1);
+    while (true) {
+        sync_terminal_size();
+        int rows = 0, cols = 0;
+        getmaxyx(stdscr, rows, cols);
+        erase();
+        box(stdscr, 0, 0);
+        attron(A_BOLD);
+        mvaddstr(0, 2, " TreeFiles ");
+        mvaddnstr(2, 3, text(Text::StartTitle), std::max(0, cols - 5));
+        attroff(A_BOLD);
+        const int top = 4;
+        // A blank row separates the folders from the drives.
+        const auto line_of = [&](int index) { return index + (index >= folders && folders > 0 ? 1 : 0); };
+        const int visible = std::max(1, rows - top - 3);
+        first = std::clamp(first, std::max(0, line_of(selected) - visible + 1), line_of(selected));
+        for (int index = 0; index < count; ++index) {
+            const int row = top + line_of(index) - first;
+            if (row < top || row >= top + visible) continue;
+            const auto& place = places[index];
+            if (index == selected) attron(A_REVERSE);
+            mvaddstr(row, 3, utf8_prefix(" " + place.name + " ", static_cast<size_t>(std::max(1, cols - 5))).c_str());
+            if (index == selected) attroff(A_REVERSE);
+            if (place.drive.total == 0) continue;
+            const std::string space = human_readable_size(place.drive.available) + " " + text(Text::FreeOf) + " " +
+                                      human_readable_size(place.drive.total);
+            const int bar_col = 3 + name_width + 4;
+            const int bar_width = std::min(40, cols - bar_col - display_width(space) - 5);
+            if (bar_width >= 5) {
+                const double used = 1.0 - static_cast<double>(place.drive.available) / static_cast<double>(place.drive.total);
+                const int filled = static_cast<int>(used * bar_width + 0.5);
+                attron(COLOR_PAIR(2));
+                for (int b = 0; b < filled; ++b) mvaddch(row, bar_col + b, ACS_CKBOARD);
+                attroff(COLOR_PAIR(2));
+                for (int b = filled; b < bar_width; ++b) mvaddch(row, bar_col + b, ACS_HLINE);
+                mvaddstr(row, bar_col + bar_width + 2, space.c_str());
+            } else if (bar_col + display_width(space) < cols - 1) {
+                mvaddstr(row, bar_col, space.c_str());
+            }
+        }
+        mvaddnstr(rows - 2, 3, text(Text::StartHint), std::max(0, cols - 5));
+        refresh();
+
+        const int ch = getch();
+        if (ch == KEY_MOUSE) {
+            const auto mouse = read_mouse();
+            if (mouse.kind == MouseKind::wheel_up) selected = std::max(0, selected - 1);
+            else if (mouse.kind == MouseKind::wheel_down) selected = std::min(count - 1, selected + 1);
+            else if (mouse.kind == MouseKind::press)
+                for (int index = 0; index < count; ++index)
+                    if (mouse.y >= top && mouse.y < top + visible && mouse.y == top + line_of(index) - first)
+                        return places[index].path;
+        } else if (ch == KEY_UP || ch == 'k') selected = (selected + count - 1) % count;
+        else if (ch == KEY_DOWN || ch == 'j') selected = (selected + 1) % count;
+        else if (ch == '\n' || ch == KEY_ENTER) return places[selected].path;
+        else if (ch == 27 || ch == 'q' || ch == 'Q') return std::nullopt;
+    }
+}
+
+static std::vector<std::string> split_lines(const std::string& value) {
+    std::vector<std::string> lines;
+    for (size_t start = 0; start <= value.size();) {
+        const size_t end = std::min(value.find('\n', start), value.size());
+        lines.push_back(value.substr(start, end - start));
+        start = end + 1;
+    }
+    return lines;
 }
 
 // Returns the chosen option, or the last one when the popup is dismissed.
@@ -502,9 +669,13 @@ static int option_popup(const std::string& message, const std::vector<const char
     int rows, cols;
     getmaxyx(stdscr, rows, cols);
     if (rows < 7 || cols < 28) return selected;
+    int longest = 0;
+    for (const auto& line : split_lines(message)) longest = std::max(longest, static_cast<int>(line.size()));
     // Long names wrap: a window larger than the screen cannot be created.
-    const int win_width = std::min(std::max((int)message.size() + 10, 28), cols);
-    auto lines = wrap_utf8(message, static_cast<size_t>(win_width - 4));
+    const int win_width = std::min(std::max(longest + 10, 28), cols);
+    std::vector<std::string> lines;
+    for (const auto& line : split_lines(message))
+        for (auto& part : wrap_utf8(line, static_cast<size_t>(win_width - 4))) lines.push_back(std::move(part));
     if ((int)lines.size() > rows - 6) lines.resize(rows - 6);
     const int options_row = std::max(1, (int)lines.size()) + 3;
     const int win_height = options_row + 3;
@@ -572,21 +743,25 @@ int show_help() {
         {text(Text::KeyEnds), text(Text::EndsAction), ERR},
         {text(Text::KeyBackspace), text(Text::ParentAction), KEY_BACKSPACE},
         {"O", text(Text::ChangeRootAction), 'o'},
+        {"D", text(Text::DrivesAction), 'd'},
         {"N", text(Text::NextPageAction), 'n'},
         {"P", text(Text::PreviousPageAction), 'p'},
         {"Q", text(Text::QuitAction), 'q'},
         {"", "", ERR},
         {"", text(Text::HelpItems), ERR},
-        {text(Text::KeyEnter), text(footer_target == FooterTarget::file ? Text::OpenAction
-            : footer_target == FooterTarget::page ? Text::MoreEntriesAction : Text::EnterAction), '\n'},
+        {text(Text::KeyEnter), text(view_context.target == FooterTarget::file ? Text::OpenAction
+            : view_context.target == FooterTarget::page ? Text::MoreEntriesAction : Text::EnterAction), '\n'},
         {"→", text(Text::UnfoldAction), KEY_RIGHT},
         {"←", text(Text::FoldAction), KEY_LEFT},
         {text(Text::KeySpace), text(Text::OpenWithSystemAction), ' '},
+        {"M", text(Text::MarkAction), 'm'},
         {text(Text::KeyDelete), text(Text::DeleteAction), KEY_DC},
+        {"Tab", text(Text::MenuAction), '\t'},
         {"", "", ERR},
         {"", text(Text::HelpList), ERR},
         {"S", text(Text::SortAction), 's'},
         {"T", text(Text::ReverseAction), 't'},
+        {"A", text(view_context.flat ? Text::TreeAction : Text::LargestAction), 'a'},
         {"/", text(Text::SearchAction), '/'},
         {"F", text(Text::ClearSearchAction), 'f'},
         {"R", text(Text::RefreshAction), 'r'},
@@ -606,7 +781,7 @@ int show_help() {
     const int count = static_cast<int>(lines.size());
     // One column when it fits; otherwise two, split at the second heading.
     const bool two_columns = rows < count + 5 && cols >= 2 * widest + 7;
-    const int split = two_columns ? 10 : count;
+    const int split = two_columns ? 11 : count;
     const int content = two_columns ? count - split : count;
     const int visible = std::min(content, rows - 5);
     const int width = std::min(cols, std::max((two_columns ? 2 * widest + 3 : widest) + 4, display_width(hint) + 4));
@@ -629,7 +804,7 @@ int show_help() {
                 draw_shortcut(win, row + 1, column, lines[index], key_width);
             } else {
                 wattron(win, A_BOLD);
-                mvwaddstr(win, row + 1, column, lines[index].action);
+                mvwaddstr(win, row + 1, column, lines[index].action.c_str());
                 wattroff(win, A_BOLD);
             }
         }

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -21,22 +22,35 @@ std::filesystem::path home_directory();
 std::filesystem::path configuration_file();
 bool replace_file(const std::filesystem::path& source, const std::filesystem::path& target, std::string& error);
 bool open_path(const std::filesystem::path& path, std::string& error);
+// Shows an item selected in the file manager; elsewhere opens its folder.
+bool reveal_path(const std::filesystem::path& path, std::string& error);
+bool copy_to_clipboard(const std::string& value);
+// Local date and time, such as 2026-01-31 18:05.
+std::string format_modified(std::filesystem::file_time_type modified);
 bool is_directory_link(const std::filesystem::path& path);
 
-enum class DirectoryRecordKind { file, directory, link };
+enum class DirectoryRecordKind { file, directory, link, other };
 struct DirectoryRecord {
     std::filesystem::path name;
     DirectoryRecordKind kind = DirectoryRecordKind::file;
     std::uintmax_t size = 0;
+    std::optional<std::filesystem::file_time_type> modified;
+    std::error_code error; // set when the entry itself could not be read
 };
 
 // Drive roots on Windows, such as C:\; empty elsewhere.
 std::vector<std::filesystem::path> drive_roots();
+struct DriveInfo {
+    std::filesystem::path root;
+    std::string label;
+    std::uintmax_t total = 0;
+    std::uintmax_t available = 0;
+};
+// Drives that can be read now, with their space.
+std::vector<DriveInfo> ready_drives();
 // Position of `needle` in `value`, or npos. Ignores case, and accents on Windows.
 size_t find_name_text(const std::string& value, const std::string& needle);
 
-// True when list_directory() can return types and sizes without opening each entry.
-bool has_fast_directory_listing();
 // Lists one directory. On error, `records` keeps what was read and `opened` tells
 // whether the directory could be opened at all. Safe to call from several threads.
 std::error_code list_directory(const std::filesystem::path& path,

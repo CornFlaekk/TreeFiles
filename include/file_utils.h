@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
+#include <unordered_map>
 #include <optional>
 #include <cstddef>
 #include <system_error>
@@ -61,7 +63,10 @@ struct EntryInfo {
     bool expanded = false;   // Solo para directorios
     SizeStatus size_status = SizeStatus::complete;
     std::optional<std::filesystem::file_time_type> modified = std::nullopt;
+    std::uintmax_t files = 0; // files below a directory
 };
+
+struct IndexedDirectory;
 
 struct ScanResult {
     ScanStatus status = ScanStatus::complete;
@@ -71,7 +76,14 @@ struct ScanResult {
     std::vector<CachedDirectorySize> pending_cache_updates;
     std::map<std::filesystem::path, int> pagination_pages;
     std::size_t matching_files = 0;
+    std::uintmax_t total_bytes = 0; // of the whole root, even when filtered
+    // Directories measured by this scan, by index_key().
+    std::unordered_map<std::filesystem::path::string_type, std::shared_ptr<const IndexedDirectory>> pending_index;
 };
+
+// `files` lists matches from the whole tree in one flat list: every file or, with a
+// filter, the files and directories that match it.
+enum class ScanView { tree, files };
 
 struct ScanOptions {
     FileSizeReader file_size_reader;
@@ -86,6 +98,7 @@ struct ScanOptions {
     bool paginate = true;
     SortOptions sort;
     FilterOptions filter;
+    ScanView view = ScanView::tree;
 };
 
 bool entry_matches_filter(const EntryInfo& entry, const FilterOptions& filter);
@@ -106,6 +119,8 @@ ScanResult scan_tree_entries(const std::filesystem::path& path,
                              const ScanOptions& options = {});
 
 void clear_dir_size_cache();
+// Forgets the sizes of a directory and its parents; the rest stays measured.
+void forget_directory_sizes(const std::filesystem::path& path);
 void commit_scan_cache(const ScanResult& result);
 void clear_tree_entries_cache();
 void prune_tree_state(std::set<std::filesystem::path>& expanded_dirs);

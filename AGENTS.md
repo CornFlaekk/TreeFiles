@@ -19,6 +19,7 @@ TreeFiles/
 ├── .gitignore
 ├── include/
 │   ├── file_utils.h           # EntryInfo, sorting and file system functions
+│   ├── directory_index.h      # Remembered contents and totals of measured folders
 │   ├── scan_controller.h      # Managed asynchronous scans and progress
 │   ├── export_utils.h         # JSON/CSV report schema, serializers and atomic output
 │   ├── ui_utils.h             # TUI rendering functions
@@ -30,6 +31,7 @@ TreeFiles/
 │   ├── main.cpp               # Entry point: main loop, keyboard and mouse handling
 │   ├── path_suggestions.cpp   # Folder suggestions for the path prompt
 │   ├── file_utils.cpp         # Directory traversal, size calc, tree building
+│   ├── directory_index.cpp    # Index shared by all scans
 │   ├── scan_controller.cpp    # Worker lifecycle, cancellation, generations
 │   ├── export_utils.cpp        # Export serialization and output replacement
 │   └── ui_utils.cpp           # TUI rendering: borders, bars, popups

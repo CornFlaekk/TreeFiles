@@ -342,7 +342,6 @@ static bool navigate_to_root(const std::filesystem::path& requested_path,
     fs::path candidate;
     if (!resolve_directory_root(requested_path, current_path, candidate, error_message)) return false;
 
-    clear_dir_size_cache();
     ScanOptions options;
     options.reset_pagination = true;
     options.sort = sort;
@@ -459,25 +458,57 @@ static int run_export(const std::filesystem::path& requested_root, const std::st
 }
 
 // Prefers the Recycle Bin; permanent deletion always needs its own confirmation.
-// Returns whether the listing must be rescanned.
-static bool delete_with_confirmation(const EntryInfo& entry) {
-    const std::string name = " \"" + entry.name + "\"?";
-    if (has_trash()) {
-        if (!confirm_popup(text(Text::TrashPrompt) + name)) return false;
-        std::string error;
-        const auto result = move_to_trash(entry.full_path, error);
-        if (result == TrashResult::moved) return true;
-        if (result == TrashResult::failed) {
-            message_popup(std::string(text(Text::Error)) + ": " + error);
-            return true;
-        }
-        if (!confirm_popup(text(Text::PermanentDeletePrompt) + name)) return false;
-    } else if (!confirm_popup(text(Text::DeletePrompt) + name)) {
-        return false;
+// Returns the items it tried to delete, whose folders must be measured again.
+static std::vector<std::filesystem::path> delete_with_confirmation(
+    const std::map<std::filesystem::path, std::uintmax_t>& items) {
+    const auto question = [](Text action, const std::vector<std::filesystem::path>& paths, std::uintmax_t bytes) {
+        std::string message = text(action);
+        if (paths.size() == 1) return message + " \"" + paths.front().filename().u8string() + "\"?";
+        message += " " + std::to_string(paths.size()) + " " + text(Text::ItemsLabel);
+        if (bytes > 0) message += " (" + human_readable_size(bytes) + ")";
+        message += "?\n";
+        constexpr size_t shown = 8;
+        for (size_t index = 0; index < std::min(shown, paths.size()); ++index)
+            message += "\n" + paths[index].filename().u8string();
+        if (paths.size() > shown)
+            message += "\n+ " + std::to_string(paths.size() - shown) + " " + text(Text::MoreItems);
+        return message;
+    };
+    std::vector<std::filesystem::path> paths;
+    std::uintmax_t bytes = 0;
+    for (const auto& [path, size] : items) {
+        paths.push_back(path);
+        bytes += size;
     }
-    if (const auto error = remove_permanently(entry.full_path))
-        message_popup(std::string(text(Text::Error)) + ": " + system_message(error));
-    return true;
+    if (paths.empty() || !confirm_popup(question(has_trash() ? Text::TrashPrompt : Text::DeletePrompt, paths, bytes)))
+        return {};
+
+    std::vector<std::filesystem::path> attempted, permanent;
+    std::string errors;
+    const auto add_error = [&](const std::filesystem::path& path, const std::string& error) {
+        errors += "\n" + path.filename().u8string() + ": " + error;
+    };
+    if (has_trash()) {
+        for (const auto& path : paths) {
+            std::string error;
+            const auto result = move_to_trash(path, error);
+            if (result == TrashResult::unavailable) {
+                permanent.push_back(path);
+                continue;
+            }
+            attempted.push_back(path);
+            if (result == TrashResult::failed) add_error(path, error);
+        }
+        if (!permanent.empty() && !confirm_popup(question(Text::PermanentDeletePrompt, permanent, 0))) permanent.clear();
+    } else {
+        permanent = paths;
+    }
+    for (const auto& path : permanent) {
+        attempted.push_back(path);
+        if (const auto error = remove_permanently(path)) add_error(path, system_message(error));
+    }
+    if (!errors.empty()) message_popup(std::string(text(Text::Error)) + ":" + errors);
+    return attempted;
 }
 
 int main(int argc, char* argv[]) {
@@ -1237,6 +1268,15 @@ int main(int argc, char* argv[]) {
     // customized size still wins.
     if (!page_size_argument && page_size == Preferences{}.page_size) page_size = 1000;
 
+    if (positional_argument_count == 0) {
+        const auto chosen = choose_location();
+        if (!chosen) {
+            endwin();
+            return 0;
+        }
+        start_path = *chosen;
+    }
+
     std::filesystem::path current_path = start_path;
     auto& expanded_dirs = get_expanded_dirs();
     double last_scan_ms = 0.0;
@@ -1248,6 +1288,11 @@ int main(int argc, char* argv[]) {
     std::filesystem::path intent_return_directory;
     bool intent_reset_pages = false;
     std::string scan_notice;
+    // The view changes once its scan completes; until then the previous one stays on screen.
+    ScanView view = ScanView::tree;
+    ScanView shown_view = view;
+    ViewContext context;
+    auto& marked = context.marked;
     bool has_snapshot = false;
     bool dragging_scrollbar = false;
     std::filesystem::path clicked_path;
@@ -1270,6 +1315,7 @@ int main(int argc, char* argv[]) {
         ScanOptions options;
         options.sort = sort_options;
         options.filter = active_filter;
+        options.view = view;
         options.reset_pagination = reset_pages;
         options.pagination_pages = reset_pages
             ? std::map<std::filesystem::path, int>{} : snapshot_resto_state();
@@ -1290,6 +1336,32 @@ int main(int argc, char* argv[]) {
         } else {
             reset_listing_view(selected, scroll_offset, need_refresh);
         }
+    };
+
+    const auto leave_flat_view = [&]() {
+        if (view != ScanView::files) return;
+        view = ScanView::tree;
+        active_filter = {};
+    };
+    // Folders already measured are not read again; refreshing does that.
+    const auto go_to = [&](const std::filesystem::path& requested, const std::filesystem::path& return_to) {
+        std::string error;
+        std::filesystem::path target;
+        if (!resolve_directory_root(requested, current_path, target, error)) {
+            message_popup(std::string(text(Text::NavigationError)) + error);
+            return;
+        }
+        leave_flat_view();
+        marked.clear();
+        select_first_owner.clear();
+        select_last_owner.clear();
+        request_scan(target, {}, true, false, return_to);
+    };
+    const auto is_item = [](const EntryInfo& entry) {
+        return entry.type != "[RESTO_NEXT]" && entry.type != "[RESTO_PREV]";
+    };
+    const auto toggle_mark = [&](const EntryInfo& entry) {
+        if (is_item(entry) && marked.erase(entry.full_path) == 0) marked[entry.full_path] = entry.size;
     };
 
     request_scan(current_path, expanded_dirs, false, false, {});
@@ -1323,6 +1395,7 @@ int main(int argc, char* argv[]) {
             expanded_dirs = std::move(completion.expanded_dirs);
             last_scan_ms = completion.elapsed_ms;
             has_snapshot = true;
+            shown_view = view;
             reset_selection = false;
             selected = 0;
             const auto target_selection = !intent_return_directory.empty()
@@ -1373,6 +1446,14 @@ int main(int argc, char* argv[]) {
         }
 
         erase();
+        context.target = entries.empty() ? FooterTarget::none
+            : entries[selected].type == "[DIR] " ? FooterTarget::directory
+            : is_item(entries[selected]) ? FooterTarget::file : FooterTarget::page;
+        context.filtered = filter_is_active(active_filter);
+        context.warnings = !scan_result.diagnostics.empty();
+        context.flat = shown_view == ScanView::files;
+        context.total_bytes = scan_result.total_bytes;
+        set_view_context(context);
         draw_header(cols, current_path, current_page, total_pages, sort_options,
                     active_filter, scan_result.matching_files);
         if (show_scan_line) {
@@ -1396,14 +1477,8 @@ int main(int argc, char* argv[]) {
             }
             draw_scan_status(1, cols, status.str());
         }
-        print_directory_entries(entries, selected, scroll_offset, visible_rows,
+        if (has_snapshot) print_directory_entries(entries, selected, scroll_offset, visible_rows,
                                 static_cast<int>(entries.size()), list_start_row, 2);
-        const FooterTarget target = entries.empty() ? FooterTarget::none
-            : entries[selected].type == "[DIR] " ? FooterTarget::directory
-            : entries[selected].type == "[FILE]" || entries[selected].type == "[LINK]" ? FooterTarget::file
-            : FooterTarget::page;
-        set_footer_context(target, !active_filter.text.empty() || !active_filter.extension.empty(),
-                           !scan_result.diagnostics.empty());
         draw_footer(rows, cols, selected, (int)entries.size(), last_scan_ms,
                     !scan_result.diagnostics.empty(), active_filter, scan_result.matching_files);
         refresh();
@@ -1411,6 +1486,7 @@ int main(int argc, char* argv[]) {
         wtimeout(stdscr, !async_scans.busy() ? -1 : show_scan_line ? 100 : 20);
         input = getch();
         if (input == ERR || !running) continue;
+        int menu_x = 7, menu_y = list_start_row + selected - scroll_offset + 1;
         if (input == KEY_MOUSE) {
             // Mouse actions select a row and then reuse the matching key below.
             const auto mouse = read_mouse();
@@ -1430,6 +1506,13 @@ int main(int argc, char* argv[]) {
             else if (mouse.kind == MouseKind::wheel_down) scroll_to(scroll_offset + 3);
             else if (mouse.kind == MouseKind::release) dragging_scrollbar = false;
             else if (mouse.kind == MouseKind::move && dragging_scrollbar) drag_to_row();
+            else if (mouse.kind == MouseKind::menu) {
+                if (row < 0 || row >= visible_rows || scroll_offset + row >= count) continue;
+                selected = scroll_offset + row;
+                menu_x = mouse.x;
+                menu_y = mouse.y;
+                input = '\t';
+            }
             else if (mouse.kind == MouseKind::press) {
                 const int index = scroll_offset + row;
                 dragging_scrollbar = max_offset > 0 && mouse.x == cols - 1 && row >= 0 && row < visible_rows;
@@ -1441,8 +1524,9 @@ int main(int argc, char* argv[]) {
                     selected = index;
                     clicked_path = entry.full_path;
                     const int branch = 2 + 5 * entry.depth;
-                    if (entry.type == "[RESTO_NEXT]" || entry.type == "[RESTO_PREV]") input = '\n';
-                    else if (entry.type == "[DIR] " && mouse.x >= branch && mouse.x < branch + 5) input = 'e';
+                    if (mouse.control) toggle_mark(entry);
+                    else if (entry.type == "[RESTO_NEXT]" || entry.type == "[RESTO_PREV]") input = '\n';
+                    else if (entry.type == "[DIR] " && !context.flat && mouse.x >= branch && mouse.x < branch + 5) input = 'e';
                     else if (mouse.double_click && same_entry) input = entry.type == "[DIR] " ? '\n' : ' ';
                 } else {
                     input = key_at(mouse.x, mouse.y);
@@ -1451,7 +1535,49 @@ int main(int argc, char* argv[]) {
             if (input == ERR) continue;
         }
         if (input == '?') input = show_help();
+        if (input == '\t' && !entries.empty() && is_item(entries[selected])) {
+            const auto& entry = entries[selected];
+            const bool directory = entry.type == "[DIR] ";
+            std::vector<MenuItem> items;
+            items.push_back({text(directory ? Text::EnterAction : Text::OpenAction), '\n'});
+            items.push_back({text(Text::RevealAction), key_reveal});
+            if (context.flat) items.push_back({text(Text::GoToFolderAction), key_go_to_folder});
+            items.push_back({text(Text::CopyPathAction), key_copy_path});
+            items.push_back({text(Text::MarkAction), 'm'});
+            items.push_back({delete_label(), KEY_DC});
+            input = context_menu(menu_x, menu_y, items);
+        }
         switch (input) {
+            case 'a':
+            case 'A':
+                if (view == ScanView::files) leave_flat_view();
+                else view = ScanView::files;
+                relist();
+                break;
+            case 'm':
+            case 'M':
+            case KEY_IC:
+                if (entries.empty()) break;
+                toggle_mark(entries[selected]);
+                if (selected + 1 < static_cast<int>(entries.size())) ++selected;
+                break;
+            case 'd':
+            case 'D':
+                if (const auto chosen = choose_location()) go_to(*chosen, {});
+                break;
+            case key_reveal:
+            case key_copy_path: {
+                const auto path = std::filesystem::absolute(entries[selected].full_path);
+                std::string error = text(Text::ClipboardError);
+                if (!(input == key_reveal ? reveal_path(path, error) : copy_to_clipboard(path.u8string())))
+                    message_popup(error);
+                break;
+            }
+            case key_go_to_folder: {
+                const auto path = entries[selected].full_path;
+                go_to(path.parent_path(), path);
+                break;
+            }
             case 'q':
             case 'Q':
                 running = false;
@@ -1477,6 +1603,12 @@ int main(int argc, char* argv[]) {
                     intent_root = current_path;
                     intent_expanded = expanded_dirs;
                     intent_reset_pages = false;
+                    view = shown_view;
+                } else if (!marked.empty()) {
+                    marked.clear();
+                } else if (view == ScanView::files) {
+                    leave_flat_view();
+                    relist();
                 }
                 break;
             case 's':
@@ -1492,12 +1624,16 @@ int main(int argc, char* argv[]) {
                 relist();
                 break;
             case '/':
-                if (prompt_for_filter(active_filter))
+                if (prompt_for_filter(active_filter)) {
+                    // A search covers the whole tree; clearing it returns to the folders.
+                    view = filter_is_active(active_filter) ? ScanView::files : ScanView::tree;
                     relist();
+                }
                 break;
             case 'f':
             case 'F':
                 active_filter = {};
+                view = ScanView::tree;
                 relist();
                 break;
             case '\n':
@@ -1505,15 +1641,7 @@ int main(int argc, char* argv[]) {
                 if (!entries.empty() && selected >= 0 && selected < static_cast<int>(entries.size())) {
                     const auto entry = entries[selected];
                     if (entry.type == "[DIR] ") {
-                        std::string error;
-                        std::filesystem::path target;
-                        if (!resolve_directory_root(entry.full_path, current_path, target, error)) {
-                            message_popup(std::string(text(Text::NavigationError)) + error);
-                        } else {
-                            select_first_owner.clear();
-                            select_last_owner.clear();
-                            request_scan(target, {}, true, true, {});
-                        }
+                        go_to(entry.full_path, {});
                     } else if (entry.type == "[RESTO_NEXT]") {
                         expand_resto(entry.full_path);
                         need_refresh = true;
@@ -1531,38 +1659,22 @@ int main(int argc, char* argv[]) {
             case KEY_BACKSPACE:
             case 8:
             case 127: {
-                std::string error;
+                if (view == ScanView::files) {
+                    leave_flat_view();
+                    relist();
+                    break;
+                }
                 std::error_code path_error;
                 const auto absolute_path = std::filesystem::absolute(current_path, path_error).lexically_normal();
-                if (path_error) {
-                    error = system_message(path_error);
-                } else if (absolute_path != absolute_path.root_path()) {
-                    const auto parent = absolute_path.parent_path();
-                    std::filesystem::path target;
-                    if (resolve_directory_root(parent, current_path, target, error)) {
-                        select_first_owner.clear();
-                        select_last_owner.clear();
-                        request_scan(target, {}, true, true, absolute_path);
-                    }
-                }
-                if (!error.empty()) message_popup(std::string(text(Text::NavigationError)) + error);
+                if (path_error) message_popup(std::string(text(Text::NavigationError)) + system_message(path_error));
+                else if (absolute_path != absolute_path.root_path()) go_to(absolute_path.parent_path(), absolute_path);
+                else if (const auto chosen = choose_location()) go_to(*chosen, {});
                 break;
             }
             case 'o':
             case 'O': {
                 std::string value;
-                if (prompt_for_path(value, current_path)) {
-                    std::string error;
-                    std::filesystem::path target;
-                    if (!resolve_directory_root(std::filesystem::u8path(value), current_path,
-                                                target, error)) {
-                        message_popup(std::string(text(Text::NavigationError)) + error);
-                    } else {
-                        select_first_owner.clear();
-                        select_last_owner.clear();
-                        request_scan(target, {}, true, true, {});
-                    }
-                }
+                if (prompt_for_path(value, current_path)) go_to(std::filesystem::u8path(value), {});
                 break;
             }
             case KEY_UP:
@@ -1584,7 +1696,7 @@ int main(int argc, char* argv[]) {
             case 'E':
             case 'l':
             case KEY_RIGHT:
-                if (!entries.empty()) {
+                if (!entries.empty() && !(context.flat && is_item(entries[selected]))) {
                     const auto& entry = entries[selected];
                     if (entry.type == "[DIR] ") {
                         auto dir_path = entry.full_path;
@@ -1607,7 +1719,7 @@ int main(int argc, char* argv[]) {
                 break;
             case 'h':
             case KEY_LEFT:
-                need_refresh = collapse_selected_directory(entries, selected, expanded_dirs);
+                if (!context.flat) need_refresh = collapse_selected_directory(entries, selected, expanded_dirs);
                 break;
             case KEY_PPAGE:
             case KEY_NPAGE: {
@@ -1656,13 +1768,16 @@ int main(int argc, char* argv[]) {
                 break;
             case KEY_DC:
                 if (async_scans.busy()) break;
-                if (!entries.empty()) {
-                    const auto& entry = entries[selected];
-                    if (entry.type == "[RESTO_PREV]" || entry.type == "[RESTO_NEXT]")
-                        break;
-                    if (delete_with_confirmation(entry)) {
+                {
+                    auto items = outermost_marked();
+                    if (marked.empty() && !entries.empty() && is_item(entries[selected]))
+                        items[entries[selected].full_path] = entries[selected].size;
+                    const auto deleted = delete_with_confirmation(items);
+                    for (const auto& path : deleted) forget_directory_sizes(path);
+                    if (!deleted.empty()) {
+                        marked.clear();
+                        prune_tree_state(expanded_dirs);
                         need_refresh = true;
-                        refresh_next_scan = true;
                     }
                 }
                 break;

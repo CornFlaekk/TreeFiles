@@ -56,7 +56,11 @@ const std::array<const char*, text_count> english = {
     "Moving around", "Files and folders", "List", "Click an option or press its key. Esc closes",
     "Move", "Previous or next screen", "Start or end", "Unfold folder", "Fold folder", "Go to another path", "Next page",
     "Previous page", "Open with its program", "Reverse the order", "Measure again", "Bar color",
-    "Sample  1.5 GB", "Enter chooses, Esc cancels"
+    "Sample  1.5 GB", "Enter chooses, Esc cancels",
+    "Largest files", "Back to folders", "Mark", "Unmark all", "Options menu", "Drives",
+    "Show in the file manager", "Copy path", "Go to its folder", "items", "more", "files", "Files",
+    "Nothing to show", "Cannot copy to the clipboard.", "Where do you want to look?",
+    "Current folder", "Your folder", "free of", "Enter opens, Esc closes"
 };
 const std::array<const char*, text_count> spanish_text = {
     "Anterior", "Siguiente", "Pag",
@@ -109,7 +113,11 @@ const std::array<const char*, text_count> spanish_text = {
     "Moverse", "Archivos y carpetas", "Lista", "Pulsa una opci\u00f3n o su tecla. Esc cierra",
     "Mover", "Pantalla anterior o siguiente", "Principio o final", "Desplegar carpeta", "Recoger carpeta", "Ir a otra ruta", "P\u00e1gina siguiente",
     "P\u00e1gina anterior", "Abrir con su programa", "Invertir el orden", "Volver a medir", "Color de las barras",
-    "Ejemplo  1,5 GB", "Intro elige, Esc cancela"
+    "Ejemplo  1,5 GB", "Intro elige, Esc cancela",
+    "M\u00e1s grandes", "Volver a carpetas", "Marcar", "Desmarcar todo", "Men\u00fa de opciones", "Discos",
+    "Mostrar en el Explorador", "Copiar la ruta", "Ir a su carpeta", "elementos", "m\u00e1s", "archivos", "Archivos",
+    "No hay nada que mostrar", "No se puede copiar al portapapeles.", "\u00bfD\u00f3nde quieres mirar?",
+    "Carpeta actual", "Tu carpeta", "libres de", "Intro abre, Esc cierra"
 };
 }
 
