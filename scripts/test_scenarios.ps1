@@ -179,7 +179,7 @@ try {
     $result = Run-Cli '--help'
     Check ($result.Code -eq 0 -and $result.Output.Contains('--page-size N')) 'CLI help documents page size'
     $result = Run-Cli '--version'
-    Check ($result.Code -eq 0 -and $result.Output.Contains('TreeFiles 0.1.0')) 'CLI reports the release version'
+    Check ($result.Code -eq 0 -and $result.Output.Contains('TreeFiles 0.2.0')) 'CLI reports the release version'
     $result = Run-Cli '--page-sze 7'
     Check ($result.Code -eq 2 -and $result.Error.Contains('Unknown option')) 'unknown option is rejected'
 

@@ -433,11 +433,12 @@ After **both** platforms pass, the workflow attaches:
 The workflow must be present in the release's tagged commit. A failed build
 prevents the upload job; rerun the failed workflow after resolving the problem.
 
-For the first version, prepare a draft release named `v0.1.0` targeting `main`.
-Merge the feature PR and wait for both platform checks before publishing the
-draft. Publishing triggers the release workflow, which verifies the package
-checksums and attaches both platforms. Downloadable archives are also available
-as workflow artifacts before publication.
+For a new version, update `include/version.h` and the version checked by both
+`scripts/test_scenarios` files, merge that change and wait for both platform checks
+on `main`. Then publish a release whose tag matches, such as `v0.2.0`. Publishing
+triggers the release workflow, which verifies the package checksums and attaches
+both platforms. Downloadable archives are also available as workflow artifacts
+before publication.
 The Linux package is built on Ubuntu 22.04 and needs glibc 2.35 or newer and
 the ncurses wide-character and C++ runtimes (`libncursesw6` and `libstdc++6`
 on Ubuntu 22.04 or newer).
