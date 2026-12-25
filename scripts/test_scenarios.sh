@@ -341,7 +341,7 @@ done
 output=$("$BINARY" --help)
 check "CLI help documents page size" "$output" 'page-size N'
 output=$("$BINARY" --version)
-check "CLI reports the release version" "$output" 'TreeFiles 0.1.0'
+check "CLI reports the release version" "$output" 'TreeFiles 0.2.0'
 if output=$("$BINARY" --headless --page-sze 7 </dev/null 2>&1); then
     status=0
 else
